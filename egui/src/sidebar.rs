@@ -301,6 +301,13 @@ pub(crate) fn row(ui: &mut Ui, text: &str, indent: f32, selected: bool, muted: b
     resp
 }
 
+/// ¿El texto cabe entero en una fila de [`row`] con esta sangría (si no, se recorta con «…»)?
+fn fits(ui: &Ui, text: &str, indent: f32) -> bool {
+    let font = theme::body_font(ui.ctx());
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, egui::Color32::WHITE).size().x);
+    w <= ui.available_width() - indent - 12.0
+}
+
 impl Sidebar {
     /// La cabecera de Archivos: nombre de la carpeta y sus acciones (como la 1.x).
     fn files_header(&mut self, ui: &mut Ui, root: &Path) -> Option<SideAct> {
@@ -584,13 +591,38 @@ impl Sidebar {
                                     .color(c.text_muted),
                                 );
                             }
+                            // Primero los de la carpeta, luego cada subcarpeta bajo su nombre; cada
+                            // archivo con solo su nombre (el completo, en el globo si no cabe).
+                            let mut files = files;
+                            let dir_of = |p: &Path| {
+                                p.parent()
+                                    .and_then(|d| d.strip_prefix(&root).ok())
+                                    .map(Path::to_path_buf)
+                                    .unwrap_or_default()
+                            };
+                            files.sort_by_cached_key(|p| {
+                                let dir = dir_of(p);
+                                (!dir.as_os_str().is_empty(), dir, p.clone())
+                            });
+                            let mut last_dir: Option<PathBuf> = None;
                             for p in files {
-                                let rel = p.strip_prefix(&root).unwrap_or(&p);
-                                let depth = rel.components().count().saturating_sub(1) as f32;
+                                let dir = dir_of(&p);
+                                let nested = !dir.as_os_str().is_empty();
+                                if nested && last_dir.as_ref() != Some(&dir) {
+                                    let label = format!("{}/", dir.display());
+                                    let r = row(ui, &label, 0.0, false, true);
+                                    let r = if fits(ui, &label, 0.0) { r } else { r.on_hover_text(&label) };
+                                    if r.on_hover_text(pick("Open this folder", "Abrir esta carpeta")).clicked() {
+                                        self.root = Some(root.join(&dir));
+                                        self.files = None;
+                                    }
+                                }
+                                last_dir = Some(dir);
+                                let indent = if nested { 14.0 } else { 0.0 };
                                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                let shown = if depth > 0.0 { rel.display().to_string() } else { name };
                                 let selected = doc.is_some_and(|d| d == p);
-                                let r = row(ui, &shown, 0.0, selected, false);
+                                let r = row(ui, &name, indent, selected, false);
+                                let r = if fits(ui, &name, indent) { r } else { r.on_hover_text(&name) };
                                 if r.clicked() {
                                     act = Some(SideAct::Open(p.clone(), None));
                                 }
