@@ -3,7 +3,7 @@
 # (`src-tauri/`) hasta la paridad; ver `docs/plan-2.0.md`.
 [package]
 name = "iureditor-egui"
-version = "2.0.0-rc.1"
+version = "2.0.0-rc.2"
 edition = "2024"
 rust-version = "1.91"
 license = "Apache-2.0"
@@ -64,6 +64,10 @@ iuredesk-html-view = { git = "https://github.com/ellaguno/iuredesk", rev = "4ec9
 version = "3"
 default-features = false
 features = ["windows-native"]
+# Apple Events (abrir .md desde Finder, enlaces iureditor://): ver src/macos.rs.
+[target.'cfg(target_os = "macos")'.dependencies.objc2]
+version = "0.6"
+
 [target.'cfg(target_os = "macos")'.dependencies.keyring]
 version = "3"
 default-features = false
@@ -90,7 +94,8 @@ egui_kittest = { version = "0.37", features = ["wgpu"] }
 iurefficient-ui = { path = "../../iurefficient-ui" }
 
 [lints.rust]
-unsafe_code = "forbid"
+# `deny` (no `forbid`): solo `macos.rs` habla con AppKit (Apple Events) y lo permite ahí.
+unsafe_code = "deny"
 
 [lints.clippy]
 unwrap_used = "deny"

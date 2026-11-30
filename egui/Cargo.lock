@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "iureditor-egui"
-version = "2.0.0-rc.1"
+version = "2.0.0-rc.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3119,6 +3119,7 @@ dependencies = [
  "iurefficient-ui",
  "keyring",
  "minisign-verify",
+ "objc2 0.6.5",
  "reqwest",
  "rfd",
  "serde",

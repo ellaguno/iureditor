@@ -220,7 +220,7 @@ impl EditorApp {
             disk_check: 0.0,
             title: String::new(),
             themed: false,
-            speller: iure_doc_ui::Speller::system(iure_doc_ui::spell::personal_path("iureditor")),
+            speller: crate::dicts::speller(),
             // En las pruebas no se tocan los borradores ni la sesión del usuario.
             drafts: if cfg!(test) { None } else { crate::drafts::drafts_dir() },
             session: if cfg!(test) { None } else { crate::drafts::session_file() },
@@ -492,6 +492,10 @@ impl EditorApp {
         }
         for a in got.into_iter().take(16) {
             self.handle_args(ctx, a);
+        }
+        let mac = crate::macos::take();
+        if !mac.is_empty() {
+            self.handle_args(ctx, mac);
         }
     }
 

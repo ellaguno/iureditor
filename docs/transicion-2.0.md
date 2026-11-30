@@ -36,8 +36,9 @@ SignPath y notarización desde las rc, si están los secretos). Hecho en `egui/`
 - migración al primer arranque (`migrate.rs`): recientes, sesión y borradores; aviso de bienvenida;
 - `iureditor://iurefficient/doc`.
 
-Pendiente: abrir archivos y enlaces por Apple Events en macOS, diccionarios incluidos en
-Windows/macOS, dependencias de WebKit que `tauri bundle` agrega al `.deb`/`.rpm` (inofensivas) y
+rc.2: diccionarios es_MX/en_US incluidos (`dicts.rs`) y Apple Events en macOS (`macos.rs`).
+
+Pendiente: firma y notarización de macOS (faltan los secretos), dependencias de WebKit que `tauri bundle` agrega al `.deb`/`.rpm` (inofensivas) y
 el GTK dentro del AppImage (más pesado), fases 2–5.
 
 ## La idea

@@ -13,6 +13,7 @@ mod assistant;
 mod backlinks;
 mod chrome;
 mod diagrams;
+mod dicts;
 mod doc;
 mod drafts;
 mod export;
@@ -20,6 +21,7 @@ mod help;
 mod instance;
 mod iure;
 mod links;
+mod macos;
 mod mcp;
 mod migrate;
 mod notes;
@@ -102,10 +104,13 @@ fn main() -> ExitCode {
         wgpu_options: wgpu_options(),
         ..Default::default()
     };
+    // macOS: los .md y enlaces que manda Finder llegan por Apple Events, no como argumentos.
+    macos::install();
     let result = eframe::run_native(
         "IureEditor",
         options,
         Box::new(move |cc| {
+            macos::set_ctx(&cc.egui_ctx);
             let mut app = app::EditorApp::with_docs(docs, active, notice);
             if let Some(f) = drafts::prefs_file() {
                 app = app.with_prefs(f);
