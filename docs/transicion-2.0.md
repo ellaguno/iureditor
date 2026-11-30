@@ -38,7 +38,7 @@ SignPath y notarización desde las rc, si están los secretos). Hecho en `egui/`
 
 rc.2: diccionarios es_MX/en_US incluidos (`dicts.rs`) y Apple Events en macOS (`macos.rs`).
 
-Pendiente: firma y notarización de macOS (faltan los secretos), dependencias de WebKit que `tauri bundle` agrega al `.deb`/`.rpm` (inofensivas) y
+Pendiente: firma y notarización de macOS (faltan los secretos), dependencias de WebKit que `tauri bundle` agrega al `.rpm` (el `.deb` se corrige con `egui/bundle/deb-deps.sh`) y
 el GTK dentro del AppImage (más pesado), fases 2–5.
 
 ## La idea

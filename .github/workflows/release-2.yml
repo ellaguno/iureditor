@@ -175,6 +175,19 @@ jobs:
           npx tauri bundle --ci --bundles ${{ matrix.bundles }} $TARGET \
             -c egui/bundle/tauri.conf.json -c '{"version":"${{ steps.v.outputs.version }}"}'
 
+      # La 2.0 no usa WebKit ni GTK: el .deb sin esas dependencias, y su firma rehecha.
+      - name: Dependencias del .deb
+        if: matrix.os == 'linux'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          DEB="$(find src-tauri/target/release/bundle/deb -name '*.deb' | head -1)"
+          egui/bundle/deb-deps.sh "$DEB"
+          if [ -f "$DEB.sig" ]; then
+            npx tauri signer sign -k "$TAURI_SIGNING_PRIVATE_KEY" -p "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" "$DEB"
+          fi
+
       - name: Comprobar firma y notarización (macOS)
         if: runner.os == 'macOS' && steps.apple.outputs.keychain != ''
         run: |
