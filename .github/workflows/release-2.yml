@@ -175,8 +175,9 @@ jobs:
           npx tauri bundle --ci --bundles ${{ matrix.bundles }} $TARGET \
             -c egui/bundle/tauri.conf.json -c '{"version":"${{ steps.v.outputs.version }}"}'
 
-      # La 2.0 no usa WebKit ni GTK: el .deb y el .rpm sin esas dependencias, y sus firmas rehechas.
-      - name: Dependencias del .deb y del .rpm
+      # La 2.0 no usa WebKit ni GTK: el .deb y el .rpm sin esas dependencias, el AppImage sin GTK
+      # dentro, y sus firmas rehechas.
+      - name: Paquetes de Linux sin WebKit ni GTK
         if: matrix.os == 'linux'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -184,9 +185,14 @@ jobs:
         run: |
           DEB="$(find src-tauri/target/release/bundle/deb -name '*.deb' | head -1)"
           RPM="$(find src-tauri/target/release/bundle/rpm -name '*.rpm' | head -1)"
+          APPIMAGE="$(find src-tauri/target/release/bundle/appimage -name '*.AppImage' | head -1)"
           egui/bundle/deb-deps.sh "$DEB"
           egui/bundle/rpm-deps.sh "$RPM"
-          for f in "$DEB" "$RPM"; do
+          egui/bundle/appimage.sh "$APPIMAGE"
+          printf '# Prueba\n' > prueba.md
+          "$APPIMAGE" --appimage-extract-and-run --export prueba.md prueba.html
+          grep -q '<h1>Prueba</h1>' prueba.html
+          for f in "$DEB" "$RPM" "$APPIMAGE"; do
             if [ -f "$f.sig" ]; then
               npx tauri signer sign -k "$TAURI_SIGNING_PRIVATE_KEY" -p "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" "$f"
             fi

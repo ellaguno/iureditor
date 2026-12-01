@@ -39,10 +39,10 @@ SignPath y notarización desde las rc, si están los secretos). Hecho en `egui/`
 rc.2: diccionarios es_MX/en_US incluidos (`dicts.rs`) y Apple Events en macOS (`macos.rs`).
 
 Las dependencias de WebKit y GTK que `tauri bundle` agrega al `.deb` y al `.rpm` se quitan con
-`egui/bundle/deb-deps.sh` y `rpm-deps.sh` (rc.4 y rc.5).
+`egui/bundle/deb-deps.sh` y `rpm-deps.sh` (rc.4 y rc.5); `appimage.sh` rehace el AppImage sin el
+GTK que mete el complemento de linuxdeploy (70 → 41 MB).
 
-Pendiente: firma y notarización de macOS (faltan los secretos), el GTK dentro del AppImage (más
-pesado), fases 2–5.
+Pendiente: firma y notarización de macOS (faltan los secretos), fases 2–5.
 
 ## La idea
 
