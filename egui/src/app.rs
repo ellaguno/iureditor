@@ -31,6 +31,21 @@ enum Picked {
     SaveAs(Option<PathBuf>, u64, Option<Then>),
     /// Exportar: destino, formato y pestaña.
     Export(Option<PathBuf>, crate::export::Format, u64),
+    /// Insertar imagen: el archivo elegido.
+    Image(Option<PathBuf>),
+}
+
+/// Una imagen elegida en «Insertar imagen…»: el editor la recibe como si se hubiera soltado.
+#[derive(Debug)]
+struct ChosenImage(PathBuf);
+
+impl egui::DroppedFile for ChosenImage {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
 }
 
 /// Una pestaña: su documento y lo que se lleva de él.
@@ -784,11 +799,20 @@ impl EditorApp {
         self.picker = None;
         match p {
             Picked::Open(Some(path)) => self.open_path(&path),
+            // Al editor, como un archivo soltado: lo copia a `assets/` e inserta su Markdown.
+            Picked::Image(Some(path)) => {
+                ctx.input_mut(|i| i.raw.dropped_files.push(std::sync::Arc::new(ChosenImage(path))));
+            }
             Picked::SaveAs(Some(path), id, then) => {
                 let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
                 let Some(t) = self.tabs.get_mut(i) else { return };
+                // Las imágenes de un documento sin título (o de su carpeta anterior) van con él.
+                let from = crate::images::base(t.doc.path.as_deref(), t.id);
                 match t.doc.save(Some(&path)) {
                     Ok(()) => {
+                        if let (Some(from), Some(to)) = (from, path.parent()) {
+                            crate::images::carry(&t.doc.text, &from, to);
+                        }
                         if self.active == i {
                             self.after_save();
                         }
@@ -801,7 +825,7 @@ impl EditorApp {
                 }
             }
             Picked::Export(Some(path), format, id) => self.start_export(ctx, path, format, id),
-            Picked::Open(None) | Picked::SaveAs(None, _, _) | Picked::Export(None, _, _) => {}
+            Picked::Open(None) | Picked::SaveAs(None, _, _) | Picked::Export(None, _, _) | Picked::Image(None) => {}
         }
     }
 
@@ -955,6 +979,19 @@ impl EditorApp {
                 }
             }
             MenuAct::GotoLine => self.goto_line = Some(String::new()),
+            MenuAct::InsertImage => {
+                let (tx, rx) = mpsc::channel();
+                let dir = self.doc().path.as_ref().and_then(|p| p.parent().map(PathBuf::from));
+                std::thread::spawn(move || {
+                    let mut d = rfd::FileDialog::new()
+                        .add_filter(pick("Images", "Imágenes"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
+                    if let Some(dir) = dir {
+                        d = d.set_directory(dir);
+                    }
+                    let _ = tx.send(Picked::Image(d.pick_file()));
+                });
+                self.picker = Some(rx);
+            }
             MenuAct::InsertToc => {
                 let toc = toc_of(&self.doc().text);
                 if toc.is_empty() {
@@ -1765,7 +1802,8 @@ impl EditorApp {
                 }
                 // Diagramas (Mermaid, mapas mentales) e imágenes de la carpeta del documento,
                 // dibujados en su lugar.
-                let folder = t.doc.path.as_ref().and_then(|p| p.parent()).map(std::path::Path::to_path_buf);
+                // Sin título: la carpeta propia de la pestaña (al guardar, sus imágenes van con él).
+                let folder = crate::images::base(t.doc.path.as_deref(), t.id);
                 let diagrams: std::sync::Arc<dyn iure_doc_ui::DiagramRenderer> =
                     std::sync::Arc::new(iure_doc_ui::Renderers(vec![
                         std::sync::Arc::new(crate::diagrams::Diagrams::new(ui)),

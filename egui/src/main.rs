@@ -18,6 +18,7 @@ mod doc;
 mod drafts;
 mod export;
 mod help;
+mod images;
 mod instance;
 mod iure;
 mod links;

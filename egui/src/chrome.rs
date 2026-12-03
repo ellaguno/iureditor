@@ -49,6 +49,7 @@ pub(crate) enum MenuAct {
     Replace,
     GotoLine,
     InsertToc,
+    InsertImage,
     SelectAll,
     /// Ver el Markdown tal cual (Ctrl+Mayús+M) y sus números de línea (Ctrl+Mayús+N).
     SourceCode,
@@ -227,6 +228,7 @@ fn menu(ui: &mut Ui, st: &MenuState<'_>) -> Option<MenuAct> {
             a!(ui, pick("Replace…", "Reemplazar…"), Some(&REPLACE), MenuAct::Replace);
             a!(ui, pick("Go to line…", "Ir a línea…"), Some(&GOTO_LINE), MenuAct::GotoLine);
             ui.separator();
+            a!(ui, pick("Insert image…", "Insertar imagen…"), None, MenuAct::InsertImage);
             a!(ui, pick("Insert table of contents", "Insertar índice"), None, MenuAct::InsertToc);
             a!(ui, pick("Command palette…", "Paleta de comandos…"), Some(&PALETTE), MenuAct::CommandPalette);
             a!(ui, pick("Select all", "Seleccionar todo"), Some(&SELECT_ALL), MenuAct::SelectAll);

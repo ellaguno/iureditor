@@ -37,6 +37,7 @@ impl Palette {
             (pick("Find…", "Buscar…"), M::Find),
             (pick("Replace…", "Reemplazar…"), M::Replace),
             (pick("Go to line…", "Ir a línea…"), M::GotoLine),
+            (pick("Insert image…", "Insertar imagen…"), M::InsertImage),
             (pick("Insert table of contents", "Insertar índice"), M::InsertToc),
             (pick("Select all", "Seleccionar todo"), M::SelectAll),
             (pick("Folder files", "Archivos de la carpeta"), M::Side(SideTab::Files)),
