@@ -3,7 +3,7 @@
 # (`src-tauri/`) hasta la paridad; ver `docs/plan-2.0.md`.
 [package]
 name = "iureditor-egui"
-version = "2.0.0-rc.7"
+version = "2.0.0-rc.8"
 edition = "2024"
 rust-version = "1.91"
 license = "Apache-2.0"
@@ -25,10 +25,10 @@ eframe = { version = "0.37", default-features = false, features = ["default_font
 # Kit de interfaz de la suite (por ruta, como en IureProject) y editor de documentos (repositorio
 # propio, etiqueta fija).
 iurefficient-ui = { path = "../../iurefficient-ui" }
-iure-doc-ui = { git = "https://github.com/ellaguno/iure-doc", tag = "v0.35.4" }
-iure-doc = { git = "https://github.com/ellaguno/iure-doc", tag = "v0.35.4" }
+iure-doc-ui = { git = "https://github.com/ellaguno/iure-doc", tag = "v0.35.5" }
+iure-doc = { git = "https://github.com/ellaguno/iure-doc", tag = "v0.35.5" }
 # Exportar a HTML, Word y PDF (S1.14; PDF con Typst, Rust puro).
-iure-doc-export = { git = "https://github.com/ellaguno/iure-doc", tag = "v0.35.4", features = ["pdf"] }
+iure-doc-export = { git = "https://github.com/ellaguno/iure-doc", tag = "v0.35.5", features = ["pdf"] }
 # Diagramas exportados como PNG.
 image = { version = "0.25", default-features = false, features = ["png"] }
 thiserror = "2"

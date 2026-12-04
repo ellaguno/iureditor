@@ -56,6 +56,8 @@ pub(crate) enum MenuAct {
     LineNumbers,
     PageWidth(crate::drafts::PageWidth),
     Spellcheck(bool),
+    /// Ayuda › Recibir versiones de prueba.
+    Prereleases(bool),
     Language(crate::drafts::LangPref),
     Help,
     Url(&'static str),
@@ -68,6 +70,7 @@ pub(crate) struct MenuState<'a> {
     pub look: &'a crate::drafts::Appearance,
     pub page: crate::drafts::PageWidth,
     pub spell: bool,
+    pub prereleases: bool,
     pub source: bool,
     pub line_numbers: bool,
     pub lang: crate::drafts::LangPref,
@@ -302,6 +305,9 @@ fn menu(ui: &mut Ui, st: &MenuState<'_>) -> Option<MenuAct> {
             }
             ui.separator();
             a!(ui, pick("Check for updates…", "Buscar actualizaciones…"), None, MenuAct::CheckUpdates);
+            if item_checked(ui, pick("Receive test versions", "Recibir versiones de prueba"), st.prereleases) {
+                act = Some(MenuAct::Prereleases(!st.prereleases));
+            }
             a!(ui, pick("About IureEditor", "Acerca de IureEditor"), None, MenuAct::About);
             ui.add_space(2.0);
             ui.label(
@@ -416,6 +422,7 @@ pub(crate) fn title_bar(app: &mut EditorApp, ui: &mut Ui, chrome: Option<&Window
                 look: &look,
                 page: app.page,
                 spell: app.spell_on,
+                prereleases: app.prereleases,
                 source: app.source,
                 line_numbers: app.line_numbers,
                 lang: app.lang,
@@ -461,8 +468,11 @@ pub(crate) fn format_bar(app: &mut EditorApp, ui: &mut Ui) {
             act = toolbar::tools(ui, toolbar::FULL);
         });
     });
-    if let Some(Pressed::Edit(e)) = act {
-        app.apply_to_active(ui.ctx(), e);
+    match act {
+        Some(Pressed::Edit(e)) => app.apply_to_active(ui.ctx(), e),
+        // La imagen la elige la app (selector de archivos), como ☰ › Edición › Insertar imagen….
+        Some(Pressed::Other(toolbar::Tool::Image)) => app.menu_act(ui.ctx(), MenuAct::InsertImage),
+        Some(Pressed::Other(_)) | None => {}
     }
 }
 

@@ -135,6 +135,8 @@ pub struct EditorApp {
     pub(crate) page: crate::drafts::PageWidth,
     /// Ver › Corrector ortográfico.
     pub(crate) spell_on: bool,
+    /// Ayuda › Recibir versiones de prueba (las preliminares también cuentan como actualización).
+    pub(crate) prereleases: bool,
     /// Ver › Código fuente (el Markdown tal cual) y sus números de línea.
     pub(crate) source: bool,
     pub(crate) line_numbers: bool,
@@ -248,6 +250,7 @@ impl EditorApp {
             clicked_link: None,
             page: crate::drafts::PageWidth::default(),
             spell_on: true,
+            prereleases: false,
             source: false,
             line_numbers: false,
             lang: crate::drafts::LangPref::default(),
@@ -276,6 +279,7 @@ impl EditorApp {
         self.page =
             key("page_width").and_then(|v| v.as_str().map(crate::drafts::PageWidth::from_key)).unwrap_or_default();
         self.spell_on = key("spellcheck").and_then(|v| v.as_bool()).unwrap_or(true);
+        self.prereleases = key("prereleases").and_then(|v| v.as_bool()).unwrap_or(false);
         self.line_numbers = key("line_numbers").and_then(|v| v.as_bool()).unwrap_or(false);
         self.lang = key("language").and_then(|v| v.as_str().map(crate::drafts::LangPref::from_key)).unwrap_or_default();
         iurefficient_ui::lang::set_lang(self.lang.lang());
@@ -892,7 +896,7 @@ impl EditorApp {
     }
 
     /// Lo elegido en el menú ☰.
-    fn menu_act(&mut self, ctx: &egui::Context, a: crate::chrome::MenuAct) {
+    pub(crate) fn menu_act(&mut self, ctx: &egui::Context, a: crate::chrome::MenuAct) {
         use crate::chrome::MenuAct;
         match a {
             MenuAct::New => self.push_tab(Doc::default()),
@@ -1020,6 +1024,14 @@ impl EditorApp {
                 self.spell_on = on;
                 self.save_pref("spellcheck", serde_json::json!(on));
             }
+            MenuAct::Prereleases(on) => {
+                self.prereleases = on;
+                self.save_pref("prereleases", serde_json::json!(on));
+                // Al encenderla, se busca ya (la versión de prueba puede ser más nueva).
+                if on {
+                    self.menu_act(ctx, crate::chrome::MenuAct::CheckUpdates);
+                }
+            }
             MenuAct::Language(l) => {
                 self.lang = l;
                 iurefficient_ui::lang::set_lang(l.lang());
@@ -1041,7 +1053,7 @@ impl EditorApp {
                 if self.updating.is_none() && self.installing.is_none() {
                     self.update = None;
                     self.installed = None;
-                    self.updating = Some(crate::updates::start());
+                    self.updating = Some(crate::updates::start(self.prereleases));
                 }
                 self.quiet_check = false;
                 self.about = true;
@@ -1120,7 +1132,7 @@ impl EditorApp {
             self.auto_checked = true;
             if self.updating.is_none() {
                 self.quiet_check = true;
-                self.updating = Some(crate::updates::start());
+                self.updating = Some(crate::updates::start(self.prereleases));
             }
         }
         if let Some(rx) = &self.installing {

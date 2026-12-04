@@ -7,6 +7,10 @@
 //! - macOS: el `.app.tar.gz` reemplaza al `.app` que corre.
 //!
 //! Si no se sabe cómo se instaló (un `.tar.gz` o `cargo run`), se ofrece la página de descargas.
+//!
+//! Con «Recibir versiones de prueba» (☰ › Ayuda) también cuentan las versiones preliminares
+//! (`2.0.0-rc.N`): se lee la lista de versiones de GitHub y se toma el `latest.json` de la más
+//! nueva. Sin ella, solo la marcada como «Latest» (la que reciben todos).
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -16,6 +20,8 @@ use iurefficient_ui::pick;
 
 /// Dónde se publica la versión más reciente.
 const LATEST: &str = "https://github.com/ellaguno/iureditor/releases/latest/download/latest.json";
+/// Las versiones publicadas (también las preliminares), las más recientes primero.
+const RELEASES_API: &str = "https://api.github.com/repos/ellaguno/iureditor/releases?per_page=30";
 /// La página de descargas.
 pub(crate) const RELEASES: &str = "https://github.com/ellaguno/iureditor/releases/latest";
 /// La clave pública del actualizador (la de la 1.x, `KEY_8F1B`), como en `tauri.conf.json`.
@@ -126,16 +132,44 @@ fn client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder().user_agent(concat!("IureEditor/", env!("CARGO_PKG_VERSION"))).build()
 }
 
-/// Busca en otro hilo; el resultado llega por el canal.
-pub(crate) fn start() -> Receiver<Check> {
+/// Busca en otro hilo (`prerelease`: también las versiones de prueba); el resultado llega por el
+/// canal.
+pub(crate) fn start(prerelease: bool) -> Receiver<Check> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let _ = tx.send(fetch());
+        let _ = tx.send(fetch(prerelease));
     });
     rx
 }
 
-fn fetch() -> Check {
+/// De la lista de versiones de GitHub (JSON de `/releases`), el `latest.json` de la más nueva que
+/// lo tenga (sin borradores; con las preliminares).
+pub(crate) fn newest_manifest(releases_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(releases_json).ok()?;
+    let mut best: Option<(String, String)> = None;
+    for r in v.as_array()?.iter().take(100) {
+        if r.get("draft").and_then(serde_json::Value::as_bool).unwrap_or(true) {
+            continue;
+        }
+        let Some(version) = r.get("tag_name").and_then(|t| t.as_str()).map(|t| t.trim_start_matches('v').to_string())
+        else {
+            continue;
+        };
+        let manifest = r.get("assets").and_then(|a| a.as_array()).and_then(|a| {
+            a.iter().find(|x| x.get("name").and_then(|n| n.as_str()) == Some("latest.json")).and_then(|x| {
+                x.get("browser_download_url").and_then(|u| u.as_str()).filter(|u| u.starts_with("https://"))
+            })
+        });
+        if let Some(url) = manifest
+            && best.as_ref().is_none_or(|(b, _)| newer(&version, b))
+        {
+            best = Some((version, url.to_string()));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn fetch(prerelease: bool) -> Check {
     let failed = |e: &dyn std::fmt::Display| {
         Check::Failed(format!("{} ({e})", pick("Could not check for updates", "No se pudo buscar actualizaciones")))
     };
@@ -144,7 +178,23 @@ fn fetch() -> Check {
         Err(e) => return failed(&e),
     };
     let body = rt.block_on(async {
-        let r = client()?.get(LATEST).timeout(Duration::from_secs(15)).send().await?.error_for_status()?;
+        let client = client()?;
+        let mut url = LATEST.to_string();
+        if prerelease {
+            let list = client
+                .get(RELEASES_API)
+                .header("Accept", "application/vnd.github+json")
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            if let Some(u) = newest_manifest(&list) {
+                url = u;
+            }
+        }
+        let r = client.get(url).timeout(Duration::from_secs(15)).send().await?.error_for_status()?;
         r.text().await
     });
     match body {
@@ -372,6 +422,28 @@ mod tests {
         assert_eq!(compare(r#"{"version":"v2.1.0"}"#, "2.0.0", None), Check::Newer("2.1.0".into(), None));
         assert_eq!(compare(r#"{"version":"1.19.2"}"#, "2.0.0-alpha.3", None), Check::UpToDate);
         assert!(matches!(compare("no es json", "2.0.0", None), Check::Failed(_)));
+    }
+
+    #[test]
+    fn test_channel_takes_the_newest_release_with_a_manifest() {
+        let m = |tag: &str| format!("https://github.com/x/releases/download/{tag}/latest.json");
+        let list = serde_json::json!([
+            {"tag_name": "v1.19.3", "draft": false, "prerelease": false,
+             "assets": [{"name": "latest.json", "browser_download_url": m("v1.19.3")}]},
+            {"tag_name": "v2.0.0-rc.10", "draft": false, "prerelease": true,
+             "assets": [{"name": "latest.json", "browser_download_url": m("v2.0.0-rc.10")}]},
+            {"tag_name": "v2.0.0-rc.11", "draft": true, "prerelease": true,
+             "assets": [{"name": "latest.json", "browser_download_url": m("v2.0.0-rc.11")}]},
+            {"tag_name": "v2.0.0-rc.12", "draft": false, "prerelease": true, "assets": []},
+            {"tag_name": "v2.0.0-rc.9", "draft": false, "prerelease": true,
+             "assets": [{"name": "latest.json", "browser_download_url": m("v2.0.0-rc.9")}]},
+            {"tag_name": "egui-v2.0.0-alpha.7", "draft": false, "prerelease": false, "assets": []}
+        ])
+        .to_string();
+        // rc.10 (no el borrador rc.11 ni la rc.12 aún sin manifiesto; rc.10 > rc.9 por número).
+        assert_eq!(newest_manifest(&list), Some(m("v2.0.0-rc.10")));
+        assert_eq!(newest_manifest("no es json"), None);
+        assert_eq!(newest_manifest("[]"), None);
     }
 
     #[test]
