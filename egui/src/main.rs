@@ -211,6 +211,12 @@ impl eframe::App for Window {
         self.0.ui(ui);
     }
 
+    /// Tras mover o redimensionar la ventana con la barra propia, el botón soltado que el
+    /// compositor se queda (si no, el cursor de la esquina se quedaba pegado).
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        iurefficient_ui::window::release_after_os_drag(ctx, raw_input);
+    }
+
     /// El fondo del tema (el de eframe es casi negro y se asomaba en modo claro).
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
