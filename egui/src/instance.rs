@@ -133,8 +133,9 @@ fn read_line(s: &mut dyn Read) -> Option<Value> {
     serde_json::from_str(line.trim()).ok()
 }
 
-/// Pasa `args` a la ventana abierta. `true` si la había y los recibió.
-pub fn forward(dir: &Path, args: &[String]) -> bool {
+/// Pasa `args` a la ventana abierta, con el token de activación del lanzador (para que pueda
+/// venir al frente en Wayland). `true` si la había y los recibió.
+pub fn forward(dir: &Path, args: &[String], activation: Option<&str>) -> bool {
     let Ok(raw) = std::fs::read_to_string(endpoint_file(dir)) else { return false };
     let Ok(info) = serde_json::from_str::<Value>(&raw) else { return false };
     let (Some(ep), Some(token)) = (Endpoint::from_json(&info), info.get("token").and_then(Value::as_str)) else {
@@ -142,7 +143,7 @@ pub fn forward(dir: &Path, args: &[String]) -> bool {
     };
     let Ok(mut s) = ep.connect() else { return false };
     let args: Vec<&String> = args.iter().take(MAX_ARGS).filter(|a| a.len() <= MAX_ARG_LEN).collect();
-    let req = json!({ "v": 1, "token": token, "open": args });
+    let req = json!({ "v": 1, "token": token, "open": args, "activation": activation });
     if writeln!(s, "{req}").is_err() || s.flush().is_err() {
         return false;
     }
@@ -170,9 +171,12 @@ impl Drop for Listener {
     }
 }
 
-/// Empieza a escuchar; `on_open` recibe los argumentos de cada segundo `iureditor` (lista vacía:
-/// solo traer la ventana al frente).
-pub fn listen(dir: &Path, on_open: impl Fn(Vec<String>) + Send + 'static) -> std::io::Result<Listener> {
+/// Lo que manda un segundo `iureditor`: sus argumentos (lista vacía: solo traer la ventana al
+/// frente) y el token de activación que le dio el lanzador.
+pub type Incoming = (Vec<String>, Option<String>);
+
+/// Empieza a escuchar; `on_open` recibe lo de cada segundo `iureditor`.
+pub fn listen(dir: &Path, on_open: impl Fn(Incoming) + Send + 'static) -> std::io::Result<Listener> {
     private_dir(dir)?;
     let token = new_token().ok_or_else(|| std::io::Error::other("sin azar"))?;
     #[cfg(unix)]
@@ -249,7 +253,13 @@ pub fn listen(dir: &Path, on_open: impl Fn(Vec<String>) + Send + 'static) -> std
                             .collect()
                     })
                     .unwrap_or_default();
-                on_open(args);
+                let activation = req
+                    .as_ref()
+                    .and_then(|r| r.get("activation"))
+                    .and_then(Value::as_str)
+                    .filter(|t| crate::activate::valid_token(t))
+                    .map(String::from);
+                on_open((args, activation));
             }
             let _ = writeln!(s, "{}", json!({ "ok": ok }));
         }
@@ -265,14 +275,16 @@ mod tests {
     fn a_second_instance_hands_over_its_arguments() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("run");
-        assert!(!forward(&dir, &["/tmp/a.md".into()]), "sin ventana abierta");
+        assert!(!forward(&dir, &["/tmp/a.md".into()], None), "sin ventana abierta");
         let (tx, rx) = std::sync::mpsc::channel();
         let l = listen(&dir, move |a| {
             let _ = tx.send(a);
         })
         .unwrap();
-        assert!(forward(&dir, &["/tmp/a.md".into(), "iureditor://insert?text=x".into()]));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), ["/tmp/a.md", "iureditor://insert?text=x"]);
+        assert!(forward(&dir, &["/tmp/a.md".into(), "iureditor://insert?text=x".into()], Some("tok-1")));
+        let (args, activation) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(args, ["/tmp/a.md", "iureditor://insert?text=x"]);
+        assert_eq!(activation.as_deref(), Some("tok-1"), "el token del lanzador llega a la ventana");
         // Sin el token: rechazado.
         let info: Value = serde_json::from_str(&std::fs::read_to_string(endpoint_file(&dir)).unwrap()).unwrap();
         let mut s = Endpoint::from_json(&info).unwrap().connect().unwrap();
@@ -286,6 +298,6 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         drop(l);
-        assert!(!forward(&dir, &[]), "al cerrar ya no hay a quién pasarle");
+        assert!(!forward(&dir, &[], None), "al cerrar ya no hay a quién pasarle");
     }
 }

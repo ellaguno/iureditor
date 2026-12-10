@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "iureditor-egui"
-version = "2.0.0-rc.8"
+version = "2.0.0-rc.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3120,6 +3120,7 @@ dependencies = [
  "keyring",
  "minisign-verify",
  "objc2 0.6.5",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",
@@ -3128,6 +3129,9 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "winresource",
  "zip",
 ]

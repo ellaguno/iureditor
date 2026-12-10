@@ -8,6 +8,7 @@
 // Sin consola en Windows (MCP por stdio sigue funcionando: el cliente pasa sus tuberías).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod activate;
 mod app;
 mod assistant;
 mod backlinks;
@@ -56,7 +57,7 @@ fn main() -> ExitCode {
     // ¿Ya hay una ventana? Se le pasan los argumentos (y se trae al frente) y se termina.
     let runtime = instance::runtime_dir();
     if let Some(dir) = &runtime
-        && instance::forward(dir, &args)
+        && instance::forward(dir, &args, activate::launch_token().as_deref())
     {
         return ExitCode::SUCCESS;
     }
@@ -124,7 +125,12 @@ fn main() -> ExitCode {
             if let Some(dir) = &runtime {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let ctx = cc.egui_ctx.clone();
-                match instance::listen(dir, move |a| {
+                // Al frente desde este hilo: tapada, la ventana no recibe cuadros en Wayland.
+                let front = activate::Activator::new(cc);
+                match instance::listen(dir, move |(a, token)| {
+                    if activate::wants_front(&a) {
+                        front.bring_to_front(token.as_deref());
+                    }
                     let _ = tx.send(a);
                     ctx.request_repaint();
                 }) {

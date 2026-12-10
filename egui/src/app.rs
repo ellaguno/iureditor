@@ -172,6 +172,9 @@ pub struct EditorApp {
 const DRAFT_DELAY: f64 = 2.5;
 /// La letra del documento respecto a la de la interfaz (≈16 px con la densidad normal, como la 1.x).
 const DOC_SCALE: f32 = 1.15;
+/// Refuerzo del texto en tema claro (ver `fonts::set_text_darkening`): medido contra FreeType con
+/// Ubuntu Sans a 16 px, 0.7 iguala la cantidad de píxeles oscuros.
+const TEXT_DARKENING: f32 = 0.7;
 /// Pestañas abiertas como mucho.
 const MAX_TABS: usize = 64;
 
@@ -1493,6 +1496,8 @@ impl EditorApp {
     fn apply_look(&self, ctx: &egui::Context) {
         let choice = iurefficient_ui::fonts::FontChoice::from_key(&self.look.font);
         iurefficient_ui::fonts::set_crisp_text(ctx, self.look.crisp);
+        // Texto con el peso que tenía en la 1.x (FreeType): sin esto se ve gris y deslavado.
+        iurefficient_ui::fonts::set_text_darkening(ctx, Some(TEXT_DARKENING));
         iurefficient_ui::fonts::install_choice(ctx, &choice);
         iurefficient_ui::theme::apply(ctx, self.theme, self.look.density);
         iurefficient_ui::system::set_text_scale(ctx, self.look.text_scale as f32 / 100.0);
@@ -1544,9 +1549,9 @@ impl EditorApp {
                     let active = i == self.active;
                     // Una pestaña: su nombre (recortado) y «×»; la activa con el fondo del documento.
                     let font = if active {
-                        iurefficient_ui::theme::semibold_font(&ctx, 13.5)
+                        iurefficient_ui::theme::semibold_font(&ctx, 14.0)
                     } else {
-                        egui::FontId::proportional(13.5)
+                        egui::FontId::proportional(14.0)
                     };
                     let g = iurefficient_ui::widgets::text::elided(
                         ui,
@@ -1597,7 +1602,9 @@ impl EditorApp {
                     }
                 }
                 ui.add_space(4.0);
-                let plus = iurefficient_ui::icons::icon_button(ui, Icon::Plus, pick("New tab", "Pestaña nueva"), true);
+                let plus = crate::chrome::bar_button(ui, pick("New tab", "Pestaña nueva"), |p, r, ink, accent| {
+                    iurefficient_ui::icons::paint(p, r, Icon::Plus, ink, accent);
+                });
                 if plus.clicked() {
                     new_tab = true;
                 }

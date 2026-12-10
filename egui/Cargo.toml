@@ -3,7 +3,7 @@
 # (`src-tauri/`) hasta la paridad; ver `docs/plan-2.0.md`.
 [package]
 name = "iureditor-egui"
-version = "2.0.0-rc.8"
+version = "2.0.0-rc.9"
 edition = "2024"
 rust-version = "1.91"
 license = "Apache-2.0"
@@ -77,6 +77,12 @@ features = ["apple-native"]
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
+# Traer la ventana al frente en Wayland con el token del lanzador (src/activate.rs): las mismas
+# cajas que ya usa winit, sobre su conexión.
+raw-window-handle = "0.6"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client"] }
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.17", default-features = false }
 
@@ -94,7 +100,8 @@ egui_kittest = { version = "0.37", features = ["wgpu"] }
 iurefficient-ui = { path = "../../iurefficient-ui" }
 
 [lints.rust]
-# `deny` (no `forbid`): solo `macos.rs` habla con AppKit (Apple Events) y lo permite ahí.
+# `deny` (no `forbid`): solo `macos.rs` (AppKit, Apple Events) y `activate.rs` (la conexión Wayland
+# de la ventana) lo permiten, en lo justo.
 unsafe_code = "deny"
 
 [lints.clippy]

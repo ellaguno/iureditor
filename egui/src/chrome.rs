@@ -5,7 +5,7 @@ use egui::{Align, Key, KeyboardShortcut, Layout, Modifiers, RichText, Sense, Ui,
 use iurefficient_ui::window::{self, WindowChrome};
 use iurefficient_ui::{Icon, icons, pick, theme};
 
-use iure_doc_ui::toolbar::{Fmt, Glyph, fmt_button};
+use iure_doc_ui::toolbar::Glyph;
 
 use crate::app::EditorApp;
 
@@ -388,6 +388,23 @@ fn appearance(ui: &mut Ui, look: &crate::drafts::Appearance) -> Option<MenuAct> 
 
 /// La barra de título: menú ☰, pestañas (con «+») y los botones de la ventana. Sin la barra del
 /// sistema, su fondo mueve la ventana.
+/// Botón de la barra de título: 32 px con el dibujo a 20 px, las medidas de la 1.x (con el icono
+/// de 18 px del kit se veían menudos junto a los botones de la ventana).
+pub(crate) fn bar_button(
+    ui: &mut Ui,
+    tip: &str,
+    draw: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32, egui::Color32),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::click());
+    let c = theme::colors(ui);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, c.hover);
+    }
+    draw(ui.painter(), egui::Rect::from_center_size(rect.center(), vec2(20.0, 20.0)), c.text, c.accent);
+    iurefficient_ui::a11y::button(&resp, tip);
+    resp.on_hover_text(tip)
+}
+
 pub(crate) fn title_bar(app: &mut EditorApp, ui: &mut Ui, chrome: Option<&WindowChrome>) -> Option<MenuAct> {
     let ctx = ui.ctx().clone();
     let c = theme::colors(ui);
@@ -406,14 +423,16 @@ pub(crate) fn title_bar(app: &mut EditorApp, ui: &mut Ui, chrome: Option<&Window
                 ui.add_space(ch.left_inset(&ctx));
                 window::window_buttons(ui, ch, false, h);
             }
-            if fmt_button(
+            let side = bar_button(
                 ui,
-                Fmt::Draw(Glyph::Sidebar),
                 pick("Show / hide the side panel", "Mostrar / ocultar el panel lateral"),
-            ) {
+                |p, r, ink, _| iure_doc_ui::toolbar::draw_glyph(p, r, Glyph::Sidebar, ink),
+            );
+            if side.clicked() {
                 act = Some(MenuAct::ToggleSidebar);
             }
-            let m = icons::icon_button(ui, Icon::Menu, pick("Menu", "Menú"), true);
+            let m =
+                bar_button(ui, pick("Menu", "Menú"), |p, r, ink, accent| icons::paint(p, r, Icon::Menu, ink, accent));
             let look = app.look.clone();
             let recent = app.recent.clone();
             let templates = app.template_names();
