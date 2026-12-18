@@ -35,7 +35,7 @@ thiserror = "2"
 # Borradores de recuperación y MCP (JSON).
 serde_json = "1"
 # `--mcp` por stdio con el protocolo de la suite (S1.8).
-iurefficient-connect = { git = "https://github.com/ellaguno/iurefficient-connect", tag = "v0.9.1", default-features = false }
+iurefficient-connect = { git = "https://github.com/ellaguno/iurefficient-connect", tag = "v0.11.0", default-features = false }
 anyhow = "1"
 # Pestaña Iurefficient: la red de `iurefficient-connect` en un hilo con tokio; espejos en JSON.
 tokio = { version = "1", default-features = false, features = ["rt", "time"] }

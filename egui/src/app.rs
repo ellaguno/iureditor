@@ -463,13 +463,13 @@ impl EditorApp {
                     self.external(ctx, path.as_deref(), iure_doc_ui::ExternalEdit::Insert(text));
                 }
                 Some(crate::links::Link::Edit { action, path }) => self.external(ctx, path.as_deref(), action),
-                Some(crate::links::Link::IureDoc { case_id, case_title, doc_id, file_name }) => {
+                Some(crate::links::Link::IureDoc { instance, case_id, case_title, doc_id, file_name }) => {
                     focus = true;
                     // La pestaña Iurefficient retoma la sesión de la suite (o pide entrar) y abre
                     // el documento al quedar conectada.
                     self.side.open = true;
                     self.side.tab = crate::sidebar::SideTab::Iurefficient;
-                    self.side.iure.open_remote(case_id, case_title, doc_id, file_name);
+                    self.side.iure.open_remote(instance, case_id, case_title, doc_id, file_name);
                 }
                 None => {
                     self.notice = Some(format!(

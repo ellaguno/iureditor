@@ -9,9 +9,16 @@
 //! `host:correo:session`), y la cuenta activa a `cuenta-activa.json`: así IureDesk, IureProject e
 //! IureDav entran solos tras conectar aquí, y al revés.
 //!
-//! Los espejos se recuerdan en `<datos>/iurefficient.json` (`ruta local → proyecto y documento`).
+//! Los espejos se recuerdan en `<datos>/iurefficient.json` (`ruta local → instancia, proyecto y
+//! documento`).
+//!
+//! F9.9: varias instancias a la vez. Las cuentas salen del registro compartido de la suite
+//! (`iurefficient_connect::registry`); el panel elige con cuál buscar y abrir, y cada espejo
+//! recuerda su instancia y se guarda siempre en ella, aunque el panel ya mire otra. Los espejos
+//! nuevos van a `iurefficient/<host>/<proyecto>/…`; los de antes se quedan donde estaban y toman la
+//! instancia con la que estaba conectada la app.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -34,6 +41,10 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(300);
 const DEBOUNCE: f64 = 0.3;
 /// Proyectos que se piden.
 const MAX_CASES: u32 = 50;
+/// Cada cuánto se relee el registro de cuentas (segundos).
+const ACCOUNTS_EVERY: f64 = 5.0;
+/// Cuentas que se muestran en el selector.
+const MAX_ACCOUNTS: usize = 16;
 
 /// Un documento de Iurefficient abierto como archivo local.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +55,10 @@ pub(crate) struct Mirror {
     pub case_title: String,
     pub document_id: String,
     pub file_name: String,
+    /// F9.9: instancia (`host[:puerto]`) de la que viene. `None` solo en espejos anteriores que no
+    /// se pudieron migrar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
 }
 
 /// Lo que se guarda en `iurefficient.json`.
@@ -85,6 +100,8 @@ pub(crate) enum Req {
     /// Pregunta al asistente (`id` de la petición; sin conversación, se abre una con `title`).
     Ask {
         id: u64,
+        /// Instancia a la que se pregunta (`None`: la del panel).
+        instance: Option<String>,
         case_id: Option<String>,
         conversation: Option<String>,
         title: String,
@@ -101,9 +118,15 @@ pub(crate) enum Req {
         code: String,
     },
     Logout,
+    /// Usar otra instancia del registro en el panel (retoma su sesión del llavero).
+    Switch(String),
     Cases(String),
     Docs(String),
     Open {
+        /// Instancia del documento (`None`: la del panel).
+        instance: Option<String>,
+        /// Dónde dejarlo, si ya había un espejo suyo.
+        to: Option<PathBuf>,
         case_id: Option<String>,
         case_title: String,
         doc_id: String,
@@ -115,6 +138,8 @@ pub(crate) enum Req {
     },
     SaveNew {
         path: PathBuf,
+        /// Instancia donde se guarda (`None`: la del panel).
+        instance: Option<String>,
         case_id: Option<String>,
         case_title: String,
     },
@@ -211,12 +236,37 @@ pub(crate) fn safe_name(name: &str) -> String {
     if s.is_empty() { "documento.md".to_string() } else { s }
 }
 
-/// Dónde vive el espejo de un documento.
-pub(crate) fn mirror_path(base: &Path, case_id: Option<&str>, doc_id: &str, file_name: &str) -> PathBuf {
-    base.join("iurefficient")
-        .join(safe_name(case_id.unwrap_or("general")))
-        .join(safe_name(doc_id))
-        .join(safe_name(file_name))
+/// Dónde vive el espejo de un documento: `iurefficient/<host>/<proyecto>/<documento>/<archivo>`
+/// (sin instancia, la ruta de antes de F9.9).
+pub(crate) fn mirror_path(
+    base: &Path,
+    instance: Option<&str>,
+    case_id: Option<&str>,
+    doc_id: &str,
+    file_name: &str,
+) -> PathBuf {
+    let mut p = base.join("iurefficient");
+    if let Some(h) = instance {
+        p = p.join(safe_name(h));
+    }
+    p.join(safe_name(case_id.unwrap_or("general"))).join(safe_name(doc_id)).join(safe_name(file_name))
+}
+
+/// `host[:puerto]` de lo que se escriba (`https://2.ds…/`, `2.ds…`), en minúsculas.
+pub(crate) fn host_of(domain: &str) -> Option<String> {
+    iurefficient_connect::account::normalize_host(domain).ok().map(|h| h.to_lowercase()).filter(|h| !h.is_empty())
+}
+
+/// Aviso de un documento cuya instancia no tiene sesión.
+fn not_connected_to(host: &str) -> String {
+    format!(
+        "{} {host}. {}",
+        pick("This document is from", "Este documento es de"),
+        pick(
+            "Connect to that instance in the Iurefficient tab.",
+            "Conéctate a esa instancia en la pestaña Iurefficient."
+        )
+    )
 }
 
 /// Documentos: primero los editables, luego por título.
@@ -231,6 +281,18 @@ fn sort_docs(docs: Vec<Document>) -> Vec<Doc> {
         .collect();
     out.sort_by(|a, b| b.editable.cmp(&a.editable).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())));
     out
+}
+
+/// F9.9: los espejos de antes (sin instancia) son de la instancia con la que estaba conectada la
+/// app. Devuelve si cambió algo.
+fn migrate_mirrors(store: &mut Store) -> bool {
+    let Some(host) = host_of(&store.domain) else { return false };
+    let mut changed = false;
+    for m in store.mirrors.values_mut().filter(|m| m.instance.is_none()) {
+        m.instance = Some(host.clone());
+        changed = true;
+    }
+    changed
 }
 
 // --- Hilo de red ---
@@ -254,7 +316,11 @@ fn human(e: &anyhow::Error) -> String {
 
 struct Worker {
     data: Option<PathBuf>,
-    session: Option<iurefficient_connect::rest::Session>,
+    /// F9.9: una sesión por instancia (`host`), y la del panel.
+    sessions: HashMap<String, iurefficient_connect::rest::Session>,
+    /// El estado «listo» de cada una, para volver a ella sin pedirlo otra vez.
+    ready_as: HashMap<String, Status>,
+    current: Option<String>,
     /// Sesión a medio abrir mientras se espera el código TOTP.
     pending: Option<iurefficient_connect::rest::Session>,
     /// Para mandar la respuesta del asistente según llega.
@@ -271,33 +337,92 @@ impl Worker {
         Rep::Status { status: Status::LoggedOut, account: acc, error }
     }
 
-    /// Deja la sesión lista: la guarda en el llavero, marca la cuenta activa y lee la terminología.
+    /// Deja la sesión lista (y la del panel): la guarda en el llavero, la registra en la suite y lee
+    /// la terminología.
     async fn ready(
         &mut self,
         sess: iurefficient_connect::rest::Session,
         user: iurefficient_connect::rest::User,
     ) -> Rep {
+        let host = self.keep(sess, user).await;
+        self.current = Some(host.clone());
+        let status = self.ready_as.get(&host).cloned().unwrap_or(Status::LoggedOut);
+        Rep::Status { status, account: None, error: None }
+    }
+
+    /// Guarda una sesión abierta sin cambiar la del panel. Devuelve su host.
+    async fn keep(
+        &mut self,
+        sess: iurefficient_connect::rest::Session,
+        user: iurefficient_connect::rest::User,
+    ) -> String {
         let acc = sess.account().clone();
         if let (Ok(json), Ok(e)) = (serde_json::to_string(&sess.export()), entry(&acc)) {
             let _ = e.set_password(&json);
         }
-        let _ = iurefficient_connect::account::set_active(&acc, APP);
+        // Registrarla no cambia la predeterminada (salvo que sea la primera).
+        let _ = iurefficient_connect::registry::add(&acc, APP);
         let case_label = match iurefficient_connect::api::terminology(&sess).await {
             Ok(t) => t.case,
             Err(_) => pick("project", "proyecto").to_string(),
         };
         let name = user.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| user.email.clone());
         let email = if user.email.is_empty() { acc.email.clone() } else { user.email };
-        self.session = Some(sess);
-        Rep::Status { status: Status::Ready { name, email, host: acc.host(), case_label }, account: None, error: None }
+        let host = acc.host().to_lowercase();
+        self.ready_as.insert(host.clone(), Status::Ready { name, email, host: host.clone(), case_label });
+        self.sessions.insert(host.clone(), sess);
+        host
+    }
+
+    /// Retoma del llavero la sesión de una cuenta.
+    async fn restore(
+        acc: iurefficient_connect::Account,
+    ) -> Result<(iurefficient_connect::rest::Session, iurefficient_connect::rest::User), Option<String>> {
+        use iurefficient_connect::rest::{Session, SessionExport};
+        let saved = entry(&acc)
+            .ok()
+            .and_then(|e| e.get_password().ok())
+            .and_then(|j| serde_json::from_str::<SessionExport>(&j).ok())
+            .filter(|s| !s.cookies.is_empty())
+            .ok_or(None)?;
+        let sess = Session::new(acc, &Self::user_agent()).map_err(|e| Some(human(&e)))?;
+        match sess.import(&saved).await {
+            Ok(user) => Ok((sess, user)),
+            Err(_) => {
+                Err(Some(pick("The session expired: sign in again.", "La sesión caducó: vuelve a entrar.").into()))
+            }
+        }
+    }
+
+    /// El host de la sesión que toca (`None`: la del panel), retomándola del llavero si hace falta.
+    async fn ensure(&mut self, instance: Option<&str>) -> Result<String, String> {
+        let Some(want) = instance.and_then(host_of) else {
+            return self
+                .current
+                .clone()
+                .filter(|h| self.sessions.contains_key(h))
+                .ok_or_else(|| pick("Connect your account first.", "Primero conecta tu cuenta.").to_string());
+        };
+        if self.sessions.contains_key(&want) {
+            return Ok(want);
+        }
+        let Some(acc) = iurefficient_connect::registry::find(&want) else { return Err(not_connected_to(&want)) };
+        match Self::restore(acc).await {
+            Ok((sess, user)) => Ok(self.keep(sess, user).await),
+            Err(_) => Err(not_connected_to(&want)),
+        }
     }
 
     async fn handle(&mut self, req: Req) -> Rep {
-        use iurefficient_connect::rest::{Login, Session, SessionExport};
+        use iurefficient_connect::rest::{Login, Session};
         match req {
-            Req::Ask { id, case_id, conversation, title, message, system } => {
+            Req::Ask { id, instance, case_id, conversation, title, message, system } => {
                 use iurefficient_connect::chat::{self, Request, Scope};
-                let Some(s) = &self.session else {
+                let host = match self.ensure(instance.as_deref()).await {
+                    Ok(h) => h,
+                    Err(error) => return Rep::AskFailed { id, error },
+                };
+                let Some(s) = self.sessions.get(&host) else {
                     return Rep::AskFailed {
                         id,
                         error: pick("Connect your account first.", "Primero conecta tu cuenta.").into(),
@@ -334,22 +459,24 @@ impl Worker {
                 let Some(active) = iurefficient_connect::account::active() else { return Self::logged_out(None, None) };
                 let Ok(acc) = active.account() else { return Self::logged_out(None, None) };
                 let who = Some((active.domain.clone(), active.email.clone()));
-                let saved = entry(&acc)
-                    .ok()
-                    .and_then(|e| e.get_password().ok())
-                    .and_then(|j| serde_json::from_str::<SessionExport>(&j).ok())
-                    .filter(|s| !s.cookies.is_empty());
-                let Some(saved) = saved else { return Self::logged_out(who, None) };
-                let sess = match Session::new(acc, &Self::user_agent()) {
-                    Ok(s) => s,
-                    Err(e) => return Self::logged_out(who, Some(human(&e))),
-                };
-                match sess.import(&saved).await {
-                    Ok(user) => self.ready(sess, user).await,
-                    Err(_) => Self::logged_out(
-                        who,
-                        Some(pick("The session expired: sign in again.", "La sesión caducó: vuelve a entrar.").into()),
-                    ),
+                match Self::restore(acc).await {
+                    Ok((sess, user)) => self.ready(sess, user).await,
+                    Err(e) => Self::logged_out(who, e),
+                }
+            }
+            Req::Switch(host) => {
+                let Some(want) = host_of(&host) else { return Self::logged_out(None, None) };
+                if let Some(st) = self.ready_as.get(&want).filter(|_| self.sessions.contains_key(&want)) {
+                    self.current = Some(want);
+                    return Rep::Status { status: st.clone(), account: None, error: None };
+                }
+                let reg = iurefficient_connect::registry::load();
+                let entry = reg.find(&want).cloned();
+                let who = Some((want.clone(), entry.as_ref().map(|e| e.email.clone()).unwrap_or_default()));
+                let Some(acc) = entry.and_then(|e| e.account().ok()) else { return Self::logged_out(who, None) };
+                match Self::restore(acc).await {
+                    Ok((sess, user)) => self.ready(sess, user).await,
+                    Err(e) => Self::logged_out(who, e),
                 }
             }
             Req::Login { domain, email, password } => {
@@ -383,50 +510,68 @@ impl Worker {
                 }
             }
             Req::Logout => {
-                if let Some(sess) = self.session.take() {
+                let Some(host) = self.current.take() else { return Self::logged_out(None, None) };
+                self.ready_as.remove(&host);
+                if let Some(sess) = self.sessions.remove(&host) {
                     let acc = sess.account().clone();
                     let _ = sess.logout().await;
                     let _ = iurefficient_connect::account::clear_active(&acc);
                     if let Ok(e) = entry(&acc) {
                         let _ = e.delete_credential();
                     }
+                    // Con otra instancia abierta, el panel pasa a ella.
+                    if let Some((h, st)) = self.ready_as.iter().find(|(h, _)| self.sessions.contains_key(*h)) {
+                        self.current = Some(h.clone());
+                        return Rep::Status { status: st.clone(), account: None, error: None };
+                    }
                     return Self::logged_out(Some((acc.host(), acc.email.clone())), None);
                 }
                 Self::logged_out(None, None)
             }
-            Req::Cases(q) => match &self.session {
+            Req::Cases(q) => match self.current.as_ref().and_then(|h| self.sessions.get(h)) {
                 Some(s) => match iurefficient_connect::api::cases(s, Some(&q), MAX_CASES).await {
                     Ok(cases) => Rep::Cases { query: q, cases },
                     Err(e) => Rep::Error(human(&e)),
                 },
                 None => Self::logged_out(None, None),
             },
-            Req::Docs(case_id) => match &self.session {
+            Req::Docs(case_id) => match self.current.as_ref().and_then(|h| self.sessions.get(h)) {
                 Some(s) => match iurefficient_connect::api::documents_of_case(s, &case_id).await {
                     Ok(d) => Rep::Docs { case_id, docs: sort_docs(d) },
                     Err(e) => Rep::Error(human(&e)),
                 },
                 None => Self::logged_out(None, None),
             },
-            Req::Open { case_id, case_title, doc_id, file_name } => {
-                let (Some(s), Some(base)) = (&self.session, &self.data) else {
+            Req::Open { instance, to, case_id, case_title, doc_id, file_name } => {
+                let host = match self.ensure(instance.as_deref()).await {
+                    Ok(h) => h,
+                    Err(e) => return Rep::Error(e),
+                };
+                let (Some(s), Some(base)) = (self.sessions.get(&host), &self.data) else {
                     return Rep::Error(pick("Not connected.", "Sin conexión.").into());
                 };
-                let path = mirror_path(base, case_id.as_deref(), &doc_id, &file_name);
+                let path =
+                    to.unwrap_or_else(|| mirror_path(base, Some(&host), case_id.as_deref(), &doc_id, &file_name));
                 if let Some(dir) = path.parent()
                     && let Err(e) = std::fs::create_dir_all(dir)
                 {
                     return Rep::Error(e.to_string());
                 }
                 match iurefficient_connect::api::download_document(s, &doc_id, &path).await {
-                    Ok(_) => {
-                        Rep::Opened { path, mirror: Mirror { case_id, case_title, document_id: doc_id, file_name } }
-                    }
+                    Ok(_) => Rep::Opened {
+                        path,
+                        mirror: Mirror { case_id, case_title, document_id: doc_id, file_name, instance: Some(host) },
+                    },
                     Err(e) => Rep::Error(human(&e)),
                 }
             }
             Req::Upload { path, mirror } => {
-                let Some(s) = &self.session else { return Self::logged_out(None, None) };
+                // Siempre a la instancia de la que vino, aunque el panel mire otra.
+                let host = match self.ensure(mirror.instance.as_deref()).await {
+                    Ok(h) => h,
+                    Err(e) => return Rep::Error(e),
+                };
+                let Some(s) = self.sessions.get(&host) else { return Self::logged_out(None, None) };
                 let opts = iurefficient_connect::api::UploadOptions {
                     case_id: mirror.case_id.clone(),
                     as_version_of: Some(mirror.document_id.clone()),
@@ -439,8 +584,12 @@ impl Worker {
                     Err(e) => Rep::Error(human(&e)),
                 }
             }
-            Req::SaveNew { path, case_id, case_title } => {
-                let Some(s) = &self.session else { return Self::logged_out(None, None) };
+            Req::SaveNew { path, instance, case_id, case_title } => {
+                let host = match self.ensure(instance.as_deref()).await {
+                    Ok(h) => h,
+                    Err(e) => return Rep::Error(e),
+                };
+                let Some(s) = self.sessions.get(&host) else { return Self::logged_out(None, None) };
                 let opts = iurefficient_connect::api::UploadOptions {
                     case_id: case_id.clone(),
                     tags: vec![APP.to_string()],
@@ -453,7 +602,10 @@ impl Worker {
                         } else {
                             d.file_name
                         };
-                        Rep::SavedNew { path, mirror: Mirror { case_id, case_title, document_id: d.id, file_name } }
+                        Rep::SavedNew {
+                            path,
+                            mirror: Mirror { case_id, case_title, document_id: d.id, file_name, instance: Some(host) },
+                        }
                     }
                     Err(e) => Rep::Error(human(&e)),
                 }
@@ -474,7 +626,15 @@ fn spawn(ctx: egui::Context, data: Option<PathBuf>) -> (Sender<Req>, Receiver<Re
                 return;
             }
         };
-        let mut w = Worker { data, session: None, pending: None, out: rtx.clone(), ctx: ctx.clone() };
+        let mut w = Worker {
+            data,
+            sessions: HashMap::new(),
+            ready_as: HashMap::new(),
+            current: None,
+            pending: None,
+            out: rtx.clone(),
+            ctx: ctx.clone(),
+        };
         while let Ok(req) = rx.recv() {
             let ask = match &req {
                 Req::Ask { id, .. } => Some(*id),
@@ -536,6 +696,11 @@ pub(crate) struct IurePanel {
     pub(crate) apps: Option<(Vec<iurefficient_connect::apps::AppStatus>, bool)>,
     /// Respuestas del asistente que aún no recogió su pestaña.
     chat: Vec<Rep>,
+    /// F9.9: cuentas del registro de la suite (host, nombre para mostrar) y cuándo se leyeron.
+    pub(crate) accounts: Vec<(String, String)>,
+    accounts_at: Option<f64>,
+    /// Instancia a la que se vuelve si se cancela «Otra instancia…».
+    back_to: Option<String>,
     apps_rx: Option<Receiver<(Vec<iurefficient_connect::apps::AppStatus>, bool)>>,
 }
 
@@ -543,19 +708,69 @@ impl IurePanel {
     /// Con la carpeta de datos de la app (espejos y `iurefficient.json`).
     pub(crate) fn new(data: Option<PathBuf>) -> Self {
         let store_path = data.as_ref().map(|d| d.join("iurefficient.json"));
-        let store: Store = store_path
+        let mut store: Store = store_path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        IurePanel {
+        let migrated = migrate_mirrors(&mut store);
+        let p = IurePanel {
             domain: store.domain.clone(),
             email: store.email.clone(),
             store,
             store_path,
             data,
             ..Default::default()
+        };
+        if migrated {
+            p.save_store();
         }
+        p
+    }
+
+    /// Host de la instancia del panel, si está conectada.
+    pub(crate) fn current_host(&self) -> Option<String> {
+        match &self.status {
+            Some(Status::Ready { host, .. }) => Some(host.clone()),
+            _ => None,
+        }
+    }
+
+    /// La instancia del documento activo, si es un espejo.
+    pub(crate) fn instance_of(&self, doc: Option<&Path>) -> Option<String> {
+        self.mirror_of(doc?)?.instance.clone()
+    }
+
+    /// Un espejo ya descargado del mismo documento de la misma instancia (para no duplicarlo).
+    fn existing_mirror(&self, instance: Option<&str>, doc_id: &str) -> Option<PathBuf> {
+        let want = instance.map(str::to_string).or_else(|| self.current_host());
+        self.store
+            .mirrors
+            .iter()
+            .find(|(_, m)| m.document_id == doc_id && m.instance.is_some() && m.instance == want)
+            .map(|(k, _)| PathBuf::from(k))
+    }
+
+    /// Relee el registro de cuentas de la suite de vez en cuando (en pruebas, no: lo fijan ellas).
+    fn refresh_accounts(&mut self, now: f64) {
+        if cfg!(test) || self.accounts_at.is_some_and(|t| now - t < ACCOUNTS_EVERY) {
+            return;
+        }
+        self.accounts_at = Some(now);
+        let reg = iurefficient_connect::registry::load();
+        self.accounts =
+            reg.accounts.iter().take(MAX_ACCOUNTS).map(|e| (e.domain.to_lowercase(), e.label().to_string())).collect();
+    }
+
+    /// Cambia la instancia del panel.
+    fn switch_to(&mut self, host: String) {
+        self.cases.clear();
+        self.case = None;
+        self.docs = None;
+        self.targets = false;
+        self.notice = None;
+        self.status = Some(Status::Checking);
+        self.send(Req::Switch(host));
     }
 
     /// Con un canal hecho a mano (pruebas: hacen de servidor).
@@ -581,15 +796,19 @@ impl IurePanel {
     }
 
     /// Abre un documento de la instancia (enlace de otra app de la suite) en cuanto haya conexión.
+    /// `instance`: la del enlace (sin ella, la del panel).
     pub(crate) fn open_remote(
         &mut self,
+        instance: Option<String>,
         case_id: Option<String>,
         case_title: Option<String>,
         doc_id: String,
         file_name: String,
     ) {
         let case_title = case_title.unwrap_or_else(|| iurefficient_ui::pick("General", "General").to_string());
-        self.pending_open = Some(Req::Open { case_id, case_title, doc_id, file_name });
+        let instance = instance.as_deref().and_then(host_of);
+        let to = instance.as_deref().and_then(|h| self.existing_mirror(Some(h), &doc_id));
+        self.pending_open = Some(Req::Open { instance, to, case_id, case_title, doc_id, file_name });
     }
 
     /// El proyecto del documento activo (si es un espejo de un proyecto): (id, título).
@@ -660,7 +879,8 @@ impl IurePanel {
 
     /// Sube `path` como documento nuevo en el proyecto.
     pub(crate) fn save_new(&mut self, path: &Path, case_id: Option<String>, case_title: String) {
-        self.send(Req::SaveNew { path: path.to_path_buf(), case_id, case_title });
+        let instance = self.current_host();
+        self.send(Req::SaveNew { path: path.to_path_buf(), instance, case_id, case_title });
     }
 
     /// Recoge las respuestas del hilo de red.
@@ -686,6 +906,13 @@ impl IurePanel {
                         self.email = e;
                     }
                     if let Status::Ready { host, email, .. } = &status {
+                        if self.current_host().as_ref() != Some(host) {
+                            self.cases.clear();
+                            self.case = None;
+                            self.docs = None;
+                        }
+                        self.back_to = None;
+                        self.accounts_at = None;
                         self.store.domain = host.clone();
                         self.store.email = email.clone();
                         self.password.clear();
@@ -786,6 +1013,8 @@ impl IurePanel {
             }
             Status::LoggedOut | Status::Totp { .. } => self.login_form(ui),
             Status::Ready { name, email, host, .. } => {
+                self.refresh_accounts(ctx.input(|i| i.time));
+                self.instance_picker(ui, &host);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&name).strong().color(c.text)).on_hover_text(format!("{email} · {host}"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -802,6 +1031,50 @@ impl IurePanel {
             }
         }
         act
+    }
+
+    /// F9.9: con varias cuentas en el registro, cuál usa el panel (y «Otra instancia…»).
+    fn instance_picker(&mut self, ui: &mut Ui, host: &str) {
+        let others = self.accounts.iter().any(|(h, _)| h != host);
+        let label_of = |h: &str| {
+            self.accounts.iter().find(|(x, _)| x == h).map(|(_, l)| l.clone()).unwrap_or_else(|| h.to_string())
+        };
+        let shown = label_of(host);
+        let mut pick_host: Option<String> = None;
+        let mut add = false;
+        let title = pick("Iurefficient instance", "Instancia de Iurefficient");
+        if others {
+            let r = egui::ComboBox::from_id_salt("iure-instance")
+                .selected_text(&shown)
+                .width(ui.available_width().max(80.0))
+                .show_ui(ui, |ui| {
+                    for (h, l) in self.accounts.clone() {
+                        let text = if l == h { h.clone() } else { format!("{l} · {h}") };
+                        if ui.selectable_label(h == host, text).clicked() && h != host {
+                            pick_host = Some(h);
+                        }
+                    }
+                    ui.separator();
+                    if ui.selectable_label(false, pick("Another instance…", "Otra instancia…")).clicked() {
+                        add = true;
+                    }
+                });
+            r.response
+                .on_hover_text(title)
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, title));
+        } else if ui.small_button(pick("Connect another instance…", "Conectar otra instancia…")).clicked() {
+            add = true;
+        }
+        if let Some(h) = pick_host {
+            self.switch_to(h);
+        } else if add {
+            self.back_to = Some(host.to_string());
+            self.domain.clear();
+            self.password.clear();
+            self.code.clear();
+            self.error = None;
+            self.status = Some(Status::LoggedOut);
+        }
     }
 
     /// Lee las apps instaladas (al momento) y luego sus últimas versiones (con red), en otro hilo.
@@ -925,7 +1198,8 @@ impl IurePanel {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, hint));
             r
         };
-        let enabled = totp.is_none() && !self.busy;
+        let asking_code = totp.is_some();
+        let enabled = !asking_code && !self.busy;
         ui.add_enabled_ui(enabled, |ui| {
             field(
                 ui,
@@ -965,6 +1239,13 @@ impl IurePanel {
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
         }
+        if !asking_code
+            && let Some(back) = self.back_to.clone()
+            && ui.link(format!("{} {back}", pick("Back to", "Volver a"))).clicked()
+        {
+            self.back_to = None;
+            self.switch_to(back);
+        }
     }
 
     /// «Documento activo»: subir versión o guardarlo en un proyecto.
@@ -985,6 +1266,15 @@ impl IurePanel {
                     icons::paint(ui.painter(), r, Icon::CloudUp, c.text_muted, c.accent);
                     ui.label(RichText::new(target).color(c.text));
                 });
+                // De otra instancia: se sube a la suya, no a la del panel.
+                if let Some(h) = m.instance.as_deref().filter(|h| self.current_host().as_deref() != Some(*h)) {
+                    let shown = self.accounts.iter().find(|(x, _)| x == h).map_or(h, |(_, l)| l.as_str());
+                    ui.label(
+                        RichText::new(format!("{} {shown}", pick("Saved to", "Se guarda en")))
+                            .small()
+                            .color(c.text_muted),
+                    );
+                }
                 if ui
                     .add_enabled(!self.busy, egui::Button::new(pick("Upload version now", "Subir versión ahora")))
                     .clicked()
@@ -1119,7 +1409,11 @@ impl IurePanel {
                                 ))
                             };
                             if doc.editable && r.clicked() {
+                                let instance = self.current_host();
+                                let to = self.existing_mirror(instance.as_deref(), &doc.id);
                                 self.send(Req::Open {
+                                    instance,
+                                    to,
                                     case_id: Some(k.id.clone()),
                                     case_title: k.title.clone(),
                                     doc_id: doc.id.clone(),
@@ -1168,10 +1462,19 @@ mod tests {
     fn mirror_paths_are_safe_and_grouped_by_project() {
         let base = Path::new("/datos");
         assert_eq!(
-            mirror_path(base, Some("c1"), "d9", "Contrato: v2/final?.md"),
+            mirror_path(base, None, Some("c1"), "d9", "Contrato: v2/final?.md"),
             Path::new("/datos/iurefficient/c1/d9/Contrato_ v2_final_.md")
         );
-        assert_eq!(mirror_path(base, None, "../x", "..md"), Path::new("/datos/iurefficient/general/_x/md"));
+        assert_eq!(mirror_path(base, None, None, "../x", "..md"), Path::new("/datos/iurefficient/general/_x/md"));
+        // F9.9: con la instancia delante (el puerto no deja «:» en la ruta).
+        assert_eq!(
+            mirror_path(base, Some("5.ds.iurefficient.com"), Some("c1"), "d9", "a.md"),
+            Path::new("/datos/iurefficient/5.ds.iurefficient.com/c1/d9/a.md")
+        );
+        assert_eq!(
+            mirror_path(base, Some("localhost:8080"), None, "d9", "a.md"),
+            Path::new("/datos/iurefficient/localhost_8080/general/d9/a.md")
+        );
         assert_eq!(safe_name("   "), "documento.md");
     }
 
@@ -1214,12 +1517,13 @@ mod tests {
         let mut p = IurePanel::with_link(Some(dir.path().to_path_buf()), tx, rx);
         server_tx.send(ready()).unwrap();
         assert_eq!(p.poll(), None);
-        let path = mirror_path(dir.path(), Some("c1"), "d1", "nota.md");
+        let path = mirror_path(dir.path(), Some("x.com"), Some("c1"), "d1", "nota.md");
         let m = Mirror {
             case_id: Some("c1".into()),
             case_title: "Caso".into(),
             document_id: "d1".into(),
             file_name: "nota.md".into(),
+            instance: Some("x.com".into()),
         };
         server_tx.send(Rep::Opened { path: path.clone(), mirror: m.clone() }).unwrap();
         assert_eq!(p.poll(), Some(IureAct::Open(path.clone())));
@@ -1234,6 +1538,109 @@ mod tests {
         p.store.autosync = Some(false);
         p.after_save(&path);
         assert!(server_rx.try_recv().is_err(), "sin «subir al guardar», no sube");
+    }
+
+    /// F9.9: los espejos de antes toman la instancia con la que estaba conectada la app, y se
+    /// guarda; sin instancia conocida se quedan como estaban.
+    #[test]
+    fn old_mirrors_take_the_instance_they_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = r#"{"domain":"https://2.DS.iurefficient.com/","email":"ana@x.com","mirrors":{
+            "/d/iurefficient/c1/d1/a.md":{"caseId":"c1","caseTitle":"Caso","documentId":"d1","fileName":"a.md"}}}"#;
+        std::fs::write(dir.path().join("iurefficient.json"), old).unwrap();
+        let p = IurePanel::new(Some(dir.path().to_path_buf()));
+        let m = p.mirror_of(Path::new("/d/iurefficient/c1/d1/a.md")).unwrap();
+        assert_eq!(m.instance.as_deref(), Some("2.ds.iurefficient.com"));
+        let saved = std::fs::read_to_string(dir.path().join("iurefficient.json")).unwrap();
+        assert!(saved.contains(r#""instance": "2.ds.iurefficient.com""#), "{saved}");
+
+        let none = r#"{"mirrors":{"/d/a.md":{"caseTitle":"","documentId":"d1","fileName":"a.md"}}}"#;
+        std::fs::write(dir.path().join("iurefficient.json"), none).unwrap();
+        let p = IurePanel::new(Some(dir.path().to_path_buf()));
+        assert_eq!(p.mirror_of(Path::new("/d/a.md")).unwrap().instance, None);
+    }
+
+    /// F9.9: cada documento va a su instancia. Un enlace con `instance` la normaliza y reutiliza el
+    /// espejo que ya había de ese documento en esa instancia (no el del mismo id en otra); subir la
+    /// versión de un espejo de otra instancia va a la suya; guardar como nuevo va a la del panel.
+    #[test]
+    fn every_document_goes_back_to_its_own_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, server_rx) = channel();
+        let (server_tx, rx) = channel();
+        let mut p = IurePanel::with_link(Some(dir.path().to_path_buf()), tx, rx);
+        server_tx.send(ready()).unwrap();
+        p.poll();
+        let mirror = |host: &str| Mirror {
+            case_id: None,
+            case_title: String::new(),
+            document_id: "d1".into(),
+            file_name: "a.md".into(),
+            instance: Some(host.into()),
+        };
+        let (in_x, in_y) = (dir.path().join("x/a.md"), dir.path().join("y/a.md"));
+        p.store.mirrors.insert(IurePanel::key(&in_x), mirror("x.com"));
+        p.store.mirrors.insert(IurePanel::key(&in_y), mirror("y.com:8443"));
+
+        p.open_remote(Some("https://Y.com:8443/".into()), None, None, "d1".into(), "a.md".into());
+        p.poll();
+        let Ok(Req::Open { instance, to, .. }) = server_rx.try_recv() else { panic!("sin abrir") };
+        assert_eq!((instance.as_deref(), to), (Some("y.com:8443"), Some(in_y.clone())));
+
+        // Un enlace sin instancia es de la del panel, que aquí no tiene ese espejo guardado aún.
+        p.open_remote(None, None, None, "d9".into(), "b.md".into());
+        p.poll();
+        let Ok(Req::Open { instance, to, .. }) = server_rx.try_recv() else { panic!("sin abrir") };
+        assert_eq!((instance, to), (None, None));
+
+        p.after_save(&in_y);
+        let Ok(Req::Upload { mirror, .. }) = server_rx.try_recv() else { panic!("sin subir") };
+        assert_eq!(mirror.instance.as_deref(), Some("y.com:8443"), "a la suya, no a la del panel (x.com)");
+        assert_eq!(p.instance_of(Some(&in_y)).as_deref(), Some("y.com:8443"));
+
+        p.save_new(&dir.path().join("nuevo.md"), None, String::new());
+        let Ok(Req::SaveNew { instance, .. }) = server_rx.try_recv() else { panic!("sin guardar") };
+        assert_eq!(instance.as_deref(), Some("x.com"));
+    }
+
+    /// F9.9: con dos cuentas en el registro, el panel elige con cuál trabajar; «Otra instancia…»
+    /// abre el formulario sin cerrar la sesión de la actual y deja volver a ella.
+    #[test]
+    fn the_panel_switches_between_instances() {
+        use egui_kittest::kittest::Queryable;
+        iurefficient_ui::lang::set_lang(iurefficient_ui::lang::Lang::Es);
+        let (tx, server_rx) = channel();
+        let (server_tx, rx) = channel();
+        let mut p = IurePanel::with_link(None, tx, rx);
+        p.accounts = vec![("x.com".into(), "Despacho".into()), ("y.com".into(), "y.com".into())];
+        server_tx.send(ready()).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(320.0, 600.0)).build_ui_state(
+            |ui, p: &mut IurePanel| {
+                p.poll();
+                p.show(ui, None);
+            },
+            p,
+        );
+        h.run_steps(3);
+        h.get_by_label("Instancia de Iurefficient").click();
+        h.run_steps(2);
+        h.get_by_label("y.com").click();
+        h.run_steps(2);
+        assert!(server_rx.try_iter().any(|r| r == Req::Switch("y.com".into())), "cambia a y.com");
+        assert_eq!(h.state().status, Some(Status::Checking));
+
+        // Vuelve lista en x.com; «Otra instancia…» deja el formulario con un enlace de regreso.
+        server_tx.send(ready()).unwrap();
+        h.run_steps(3);
+        h.get_by_label("Instancia de Iurefficient").click();
+        h.run_steps(2);
+        h.get_by_label("Otra instancia…").click();
+        h.run_steps(2);
+        assert_eq!(h.state().status, Some(Status::LoggedOut));
+        assert!(h.state().domain.is_empty());
+        h.get_by_label("Volver a x.com").click();
+        h.run_steps(2);
+        assert!(server_rx.try_iter().any(|r| r == Req::Switch("x.com".into())), "cambia a x.com");
     }
 
     fn typ(h: &mut egui_kittest::Harness<'_, IurePanel>, label: &str, text: &str) {

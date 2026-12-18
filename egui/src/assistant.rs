@@ -62,6 +62,10 @@ pub(crate) struct Assistant {
     global: bool,
     /// Conversación abierta: (proyecto, id).
     conversation: Option<(Option<String>, String)>,
+    /// F9.9: instancia de la conversación abierta (otra instancia, otra conversación).
+    conv_instance: Option<String>,
+    /// F9.9: instancia del documento activo, si es un espejo (su proyecto es de ella).
+    doc_instance: Option<String>,
     /// Petición en curso.
     pending: Option<u64>,
     next_id: u64,
@@ -205,14 +209,19 @@ impl Assistant {
             }
         }
         let case_id = case.filter(|_| !self.global).map(|c| c.0.clone());
-        // Otra conversación si cambió el proyecto.
-        if self.conversation.as_ref().is_some_and(|(c, _)| *c != case_id) {
+        // El proyecto del documento es de su instancia; sin proyecto, la del panel.
+        let instance = case_id.as_ref().and_then(|_| self.doc_instance.clone());
+        let conv_instance = instance.clone().or_else(|| iure.current_host());
+        // Otra conversación si cambió el proyecto o la instancia.
+        if self.conversation.as_ref().is_some_and(|(c, _)| *c != case_id) || self.conv_instance != conv_instance {
             self.conversation = None;
         }
+        self.conv_instance = conv_instance;
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
         let sent = iure.ask(Req::Ask {
             id,
+            instance,
             case_id: case_id.clone(),
             conversation: self.conversation.as_ref().map(|c| c.1.clone()),
             title: format!("iureditor · {doc_name}"),
@@ -307,6 +316,7 @@ impl Assistant {
             return act;
         }
         let case = iure.case_of(doc);
+        self.doc_instance = iure.instance_of(doc);
         let word = iure.case_word();
         let in_case = case.is_some() && !self.global;
         let doc_name = doc

@@ -5,8 +5,9 @@
 //!   dictar; entra aunque la ventana no tenga el foco, que GNOME en Wayland no le da a otra app).
 //! - `iureditor://edit?action=<delete-word|delete-line|undo>&path=<ruta opcional>`: edición
 //!   mínima por voz.
-//! - `iureditor://iurefficient/doc?case=<id>&title=<proyecto>&doc=<id>&name=<archivo>`: abrir un
-//!   documento de la instancia (IureDesk, IureProject) como espejo local, como la 1.x.
+//! - `iureditor://iurefficient/doc?case=<id>&title=<proyecto>&doc=<id>&name=<archivo>&instance=<host>`:
+//!   abrir un documento de la instancia (IureDesk, IureProject) como espejo local, como la 1.x. Sin
+//!   `instance`, la del panel (los enlaces de antes de F9.9).
 //!
 //! Un enlace solo abre o escribe en un documento ya abierto por el usuario (o el que pide abrir):
 //! nunca guarda, borra archivos ni ejecuta nada.
@@ -20,9 +21,21 @@ const MAX_INSERT: usize = 64 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
     Open(PathBuf),
-    Insert { text: String, path: Option<PathBuf> },
-    Edit { action: iure_doc_ui::ExternalEdit, path: Option<PathBuf> },
-    IureDoc { case_id: Option<String>, case_title: Option<String>, doc_id: String, file_name: String },
+    Insert {
+        text: String,
+        path: Option<PathBuf>,
+    },
+    Edit {
+        action: iure_doc_ui::ExternalEdit,
+        path: Option<PathBuf>,
+    },
+    IureDoc {
+        instance: Option<String>,
+        case_id: Option<String>,
+        case_title: Option<String>,
+        doc_id: String,
+        file_name: String,
+    },
 }
 
 /// Un argumento de la línea de órdenes (ruta o enlace). `None` si no se entiende.
@@ -54,6 +67,7 @@ pub fn parse(arg: &str) -> Option<Link> {
             Some(Link::Edit { action, path })
         }
         "iurefficient/doc" => Some(Link::IureDoc {
+            instance: get("instance"),
             case_id: get("case"),
             case_title: get("title"),
             doc_id: get("doc")?,
@@ -73,10 +87,22 @@ mod tests {
         assert_eq!(
             parse("iureditor://iurefficient/doc?case=c1&title=Caso%20A&doc=d9&name=nota.md"),
             Some(Link::IureDoc {
+                instance: None,
                 case_id: Some("c1".into()),
                 case_title: Some("Caso A".into()),
                 doc_id: "d9".into(),
                 file_name: "nota.md".into()
+            })
+        );
+        // F9.9: con la instancia del documento.
+        assert_eq!(
+            parse("iureditor://iurefficient/doc?doc=d9&instance=5.ds.iurefficient.com"),
+            Some(Link::IureDoc {
+                instance: Some("5.ds.iurefficient.com".into()),
+                case_id: None,
+                case_title: None,
+                doc_id: "d9".into(),
+                file_name: iurefficient_ui::pick("document.md", "documento.md").into()
             })
         );
         assert_eq!(parse("iureditor://iurefficient/doc?case=c1"), None, "sin documento");
