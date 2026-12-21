@@ -22,6 +22,8 @@ const MAX_FILES: usize = 2_000;
 const MAX_DEPTH: usize = 6;
 /// Archivo más grande en el que se busca.
 const MAX_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
+/// Líneas de una misma nota en los resultados como mucho.
+const MAX_LINES_PER_FILE: usize = 20;
 /// Resultados de búsqueda como mucho.
 const MAX_HITS: usize = 500;
 
@@ -301,33 +303,103 @@ pub(crate) fn list_tree(root: &Path) -> Tree {
     (out, empty)
 }
 
-/// Busca `query` (sin distinguir mayúsculas) en los documentos de `root`.
+/// Las palabras de un texto, sin mayúsculas ni acentos.
+fn words(text: &str) -> Vec<String> {
+    crate::notes::fold(text).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// Busca `query` en los documentos de `root`, sin distinguir mayúsculas ni acentos. Una nota
+/// aparece si tiene todas las palabras (en el texto o en el nombre del archivo); las notas van de
+/// la más a la menos relevante (BM25, con un extra si la frase está entera o si las palabras están
+/// en el nombre) y, en cada una, las líneas con alguna palabra, en orden.
 pub(crate) fn search(root: &Path, query: &str) -> Vec<Hit> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    let phrase = crate::notes::fold(query.trim());
+    let mut terms = words(query);
+    terms.sort();
+    terms.dedup();
+    if terms.is_empty() {
         return Vec::new();
     }
-    let mut hits = Vec::new();
+    // Cada nota que tiene todas las palabras: (ruta, texto, veces de cada palabra, palabras, en el
+    // nombre).
+    struct Doc {
+        path: PathBuf,
+        text: String,
+        tf: Vec<usize>,
+        len: usize,
+        in_name: usize,
+    }
+    let mut docs = Vec::new();
+    let mut total = 0usize;
+    let mut df = vec![0usize; terms.len()];
     for path in list_docs(root) {
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         if meta.len() > MAX_SEARCH_BYTES {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let folded = crate::notes::fold(&text);
+        let name = path.file_stem().map(|n| crate::notes::fold(&n.to_string_lossy())).unwrap_or_default();
+        let tf: Vec<usize> = terms.iter().map(|t| folded.matches(t.as_str()).count()).collect();
+        let len = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).count();
+        total += len;
+        let in_name = terms.iter().filter(|t| name.contains(t.as_str())).count();
+        if terms.iter().zip(&tf).any(|(t, n)| *n == 0 && !name.contains(t.as_str())) {
+            continue;
+        }
+        for (d, n) in df.iter_mut().zip(&tf) {
+            *d += usize::from(*n > 0);
+        }
+        docs.push(Doc { path, text, tf, len, in_name });
+    }
+    let n = docs.len().max(1) as f64;
+    let avg = (total as f64 / docs.len().max(1) as f64).max(1.0);
+    let (k1, b) = (1.2, 0.75);
+    let score = |d: &Doc| {
+        let mut s = 0.0;
+        for (tf, df) in d.tf.iter().zip(&df) {
+            let idf = ((n - *df as f64 + 0.5) / (*df as f64 + 0.5) + 1.0).ln();
+            let tf = *tf as f64;
+            s += idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * d.len as f64 / avg));
+        }
+        // La frase entera (con más de una palabra) y las palabras en el nombre pesan más.
+        if terms.len() > 1 && crate::notes::fold(&d.text).contains(&phrase) {
+            s += 2.0;
+        }
+        s + 3.0 * d.in_name as f64 / terms.len() as f64
+    };
+    let mut ranked: Vec<(f64, Doc)> = docs.into_iter().map(|d| (score(&d), d)).collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    let mut hits = Vec::new();
+    for (_, d) in ranked {
         let mut at = 0usize;
-        for (i, line) in text.split('\n').enumerate() {
-            if line.to_lowercase().contains(&q) {
+        let mut found = 0usize;
+        for (i, line) in d.text.split('\n').enumerate() {
+            let fl = crate::notes::fold(line);
+            if found < MAX_LINES_PER_FILE && terms.iter().any(|t| fl.contains(t.as_str())) {
                 hits.push(Hit {
-                    path: path.clone(),
+                    path: d.path.clone(),
                     line: i + 1,
                     offset: at,
                     snippet: line.trim().chars().take(120).collect(),
                 });
-                if hits.len() >= MAX_HITS {
-                    return hits;
-                }
+                found += 1;
             }
             at += line.chars().count() + 1;
+        }
+        // Solo por el nombre: la nota, con su primera línea.
+        if found == 0 {
+            let first = d.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            hits.push(Hit {
+                path: d.path.clone(),
+                line: 1,
+                offset: 0,
+                snippet: first.trim().chars().take(120).collect(),
+            });
+        }
+        if hits.len() >= MAX_HITS {
+            hits.truncate(MAX_HITS);
+            break;
         }
     }
     hits
@@ -874,8 +946,39 @@ mod tests {
         assert_eq!(files.len(), 2, "{files:?}");
         let hits = search(dir.path(), "audiencia");
         assert_eq!(hits.len(), 2);
-        assert_eq!((hits[0].line, hits[0].offset), (2, 4));
-        assert_eq!(hits[1].line, 2);
+        let a = hits.iter().find(|h| h.path.ends_with("a.md")).unwrap();
+        assert_eq!((a.line, a.offset), (2, 4));
+        assert!(hits.iter().all(|h| h.line == 2));
         assert!(search(dir.path(), "   ").is_empty());
+    }
+
+    #[test]
+    fn search_ranks_notes_by_relevance() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = |n: &str, t: &str| std::fs::write(dir.path().join(n), t).unwrap();
+        w("a.md", "Notas varias.\nUna mención de la audiencia.\nOtra cosa.\nY más relleno para alargar.\n");
+        w("b.md", "# Audiencia\nLa audiencia de pruebas.\nAudiencia y AUDIÉNCIA.\n");
+        w("c.md", "La renta del local.\n");
+        w("Audiencia inicial.md", "Lunes a las 10.\n");
+        w("d.md", "audiencia sin la otra palabra\n");
+        let files = |q: &str| {
+            let mut v: Vec<String> = Vec::new();
+            for h in search(dir.path(), q) {
+                let n = h.path.file_name().unwrap().to_string_lossy().into_owned();
+                if !v.contains(&n) {
+                    v.push(n);
+                }
+            }
+            v
+        };
+        // El nombre pesa más; luego la que más la repite; sin acentos.
+        assert_eq!(files("audiencia"), ["Audiencia inicial.md", "b.md", "d.md", "a.md"]);
+        assert_eq!(files("audiéncia").len(), 4);
+        // Todas las palabras, en el texto o en el nombre.
+        assert_eq!(files("audiencia lunes"), ["Audiencia inicial.md"]);
+        assert_eq!(files("audiencia pruebas"), ["b.md"]);
+        // Solo por el nombre: aparece con su primera línea.
+        let h = search(dir.path(), "inicial");
+        assert_eq!((h.len(), h[0].snippet.as_str()), (1, "Lunes a las 10."));
     }
 }

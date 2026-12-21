@@ -13,7 +13,7 @@ const REFRESH: Duration = Duration::from_secs(5);
 const MAX_NOTES: usize = 10_000;
 
 /// Sin mayúsculas ni acentos.
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.chars()
         .flat_map(char::to_lowercase)
         .map(|c| match c {
