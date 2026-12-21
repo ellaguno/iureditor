@@ -2,3 +2,8 @@ iureditor
 Copyright 2026 Eduardo Llaguno
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+egui/src/navhistory.rs (Back and Forward between notes) is adapted from navhistory.rs of
+NoteCraft (https://github.com/AlienTechSoftware/notecraft), Copyright AlienTechSoftware and
+contributors, licensed under the MIT License or the Apache License, Version 2.0, used here under
+the Apache License, Version 2.0.

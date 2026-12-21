@@ -166,6 +166,18 @@ pub struct EditorApp {
     installed: Option<crate::updates::Installed>,
     /// Al cerrar, volver a abrir la app (ya actualizada).
     restart: Option<crate::updates::Relaunch>,
+    /// Atrás y Adelante entre notas.
+    pub(crate) hist: crate::navhistory::NavHistory,
+    /// Actualizar los enlaces a una nota renombrada: contándolos o preguntando.
+    relink: Option<Relink>,
+}
+
+/// Los enlaces a una nota renombrada (`crate::relink`).
+enum Relink {
+    /// Contándolos en otro hilo: las notas de la carpeta y las que tienen enlaces.
+    Scanning(crate::relink::Renamed, mpsc::Receiver<(Vec<PathBuf>, crate::relink::Plan)>),
+    /// «¿Actualizarlos?».
+    Ask(crate::relink::Renamed, Vec<PathBuf>, crate::relink::Plan),
 }
 
 /// Espera tras el último cambio antes de escribir el borrador (como IureEditor Tauri).
@@ -270,6 +282,8 @@ impl EditorApp {
             installing: None,
             installed: None,
             restart: None,
+            hist: crate::navhistory::NavHistory::default(),
+            relink: None,
         }
     }
 
@@ -1348,6 +1362,8 @@ impl EditorApp {
                         t.doc.path = Some(to.clone());
                     }
                 }
+                self.hist.relocate(&from, &to);
+                self.start_relink(ctx, from, to);
             }
             SideAct::Iure(a) => self.iure_act(a),
             SideAct::Follow(l) => self.follow_link(ctx, &l),
@@ -1535,15 +1551,201 @@ impl EditorApp {
     }
 
     /// Las pestañas en la barra de título: un clic cambia, «×» (o el botón del medio) cierra.
+    /// Atrás (`forward == false`) o Adelante: abre la nota (o pasa a su pestaña).
+    pub(crate) fn navigate(&mut self, forward: bool) {
+        let exists = |p: &std::path::Path| p.is_file();
+        let to = if forward { self.hist.forward(exists) } else { self.hist.back(exists) };
+        if let Some(p) = to {
+            self.open_path(&p);
+        }
+    }
+
+    /// Alt+← / Alt+→ (en macOS, Cmd+[ / Cmd+]) y los botones laterales del ratón.
+    fn nav_keys(&mut self, ctx: &egui::Context) {
+        let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+        let (back, fwd) = ctx.input_mut(|i| {
+            let (kb, kf) = if mac {
+                (
+                    i.consume_key(Modifiers::COMMAND, Key::OpenBracket),
+                    i.consume_key(Modifiers::COMMAND, Key::CloseBracket),
+                )
+            } else {
+                (i.consume_key(Modifiers::ALT, Key::ArrowLeft), i.consume_key(Modifiers::ALT, Key::ArrowRight))
+            };
+            (
+                kb || i.pointer.button_pressed(egui::PointerButton::Extra1),
+                kf || i.pointer.button_pressed(egui::PointerButton::Extra2),
+            )
+        });
+        if back {
+            self.navigate(false);
+        }
+        if fwd {
+            self.navigate(true);
+        }
+    }
+
+    /// Una nota se renombró: cuenta en otro hilo los enlaces que apuntaban a ella.
+    fn start_relink(&mut self, ctx: &egui::Context, from: PathBuf, to: PathBuf) {
+        let Some(root) = self.side.folder(self.doc().path.as_deref()) else { return };
+        if !to.starts_with(&root) {
+            return;
+        }
+        let r = crate::relink::Renamed { root: root.clone(), from, to };
+        let (tx, rx) = mpsc::channel();
+        let (job, ctx) = (r.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let files = crate::sidebar::list_docs(&job.root);
+            let plan = crate::relink::plan(&job, &files);
+            let _ = tx.send((files, plan));
+            ctx.request_repaint();
+        });
+        self.relink = Some(Relink::Scanning(r, rx));
+    }
+
+    fn poll_relink(&mut self) {
+        if let Some(Relink::Scanning(r, rx)) = &self.relink
+            && let Ok((files, plan)) = rx.try_recv()
+        {
+            self.relink = (!plan.is_empty()).then(|| Relink::Ask(r.clone(), files, plan));
+        }
+    }
+
+    /// «¿Actualizar los enlaces?» tras renombrar.
+    fn relink_window(&mut self, ctx: &egui::Context) {
+        if !matches!(self.relink, Some(Relink::Ask(..))) {
+            return;
+        }
+        let Some(Relink::Ask(r, files, plan)) = self.relink.take() else { return };
+        let name = |p: &std::path::Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let links: usize = plan.iter().map(|(_, n)| n).sum();
+        let mut answer = None;
+        egui::Window::new(pick("Update links", "Actualizar enlaces"))
+            .id(egui::Id::unique("iureditor-relink"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 80.0])
+            .show(ctx, |ui| {
+                ui.label(format!("«{}» {} «{}».", name(&r.from), pick("is now", "ahora es"), name(&r.to)));
+                ui.label(format!(
+                    "{links} {} {} {}. {}",
+                    pick(
+                        if links == 1 { "link in" } else { "links in" },
+                        if links == 1 { "enlace en" } else { "enlaces en" }
+                    ),
+                    plan.len(),
+                    pick(
+                        if plan.len() == 1 { "note points to it" } else { "notes point to it" },
+                        if plan.len() == 1 { "nota apuntan a ella" } else { "notas apuntan a ella" }
+                    ),
+                    pick("Update them?", "¿Actualizarlos?")
+                ));
+                ui.add_space(4.0);
+                for (p, n) in plan.iter().take(8) {
+                    let rel = p.strip_prefix(&r.root).unwrap_or(p);
+                    ui.label(egui::RichText::new(format!("• {} ({n})", rel.display())).small());
+                }
+                if plan.len() > 8 {
+                    ui.label(egui::RichText::new(format!("… +{}", plan.len() - 8)).small());
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(pick("Update", "Actualizar")).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(pick("Don't update", "No actualizar")).clicked()
+                        || ui.input(|i| i.key_pressed(Key::Escape))
+                    {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            Some(true) => self.apply_relink(&r, &files, &plan),
+            Some(false) => {}
+            None => self.relink = Some(Relink::Ask(r, files, plan)),
+        }
+    }
+
+    /// Reescribe los enlaces de `plan`. Una nota abierta cambia en su pestaña y en el disco (sus
+    /// cambios sin guardar se conservan, con el enlace ya cambiado).
+    pub(crate) fn apply_relink(&mut self, r: &crate::relink::Renamed, files: &[PathBuf], plan: &crate::relink::Plan) {
+        let (mut links, mut notes, mut failed) = (0usize, 0usize, Vec::new());
+        for (p, _) in plan {
+            let done = if let Some(t) = self.tabs.iter_mut().find(|t| t.doc.path.as_deref() == Some(p.as_path())) {
+                let (text, n1) = r.rewrite(&t.doc.text, p, files);
+                let (saved, n2) = r.rewrite(&t.doc.saved, p, files);
+                let mut disk = Doc { path: Some(p.clone()), text: saved, ..Doc::default() };
+                let ok = n2 == 0 || disk.save(None).is_ok();
+                if ok {
+                    t.doc.saved = disk.text;
+                    if n2 > 0 {
+                        t.doc.mtime = disk.mtime;
+                    }
+                    t.doc.text = text;
+                }
+                ok.then_some(n1.max(n2))
+            } else {
+                match Doc::open(p) {
+                    Ok(mut d) => {
+                        let (text, n) = r.rewrite(&d.text, p, files);
+                        d.text = text;
+                        (n == 0 || d.save(None).is_ok()).then_some(n)
+                    }
+                    Err(_) => None,
+                }
+            };
+            match done {
+                Some(n) if n > 0 => {
+                    links += n;
+                    notes += 1;
+                }
+                Some(_) => {}
+                None => failed.push(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            }
+        }
+        if failed.is_empty() {
+            self.info = Some(format!(
+                "{} {links} {} {notes} {}.",
+                pick("Updated", "Se actualizaron"),
+                pick("links in", "enlaces en"),
+                pick("notes", "notas")
+            ));
+        } else {
+            self.notice = Some(format!(
+                "{}: {}",
+                pick("Could not update the links of", "No se pudieron actualizar los enlaces de"),
+                failed.join(", ")
+            ));
+        }
+    }
+
     pub(crate) fn tab_strip(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let c = iurefficient_ui::theme::colors(ui);
         let mut select = None;
         let mut close = None;
         let mut new_tab = false;
+        let mut nav = None;
         egui::ScrollArea::horizontal().id_salt("iureditor-tabs").auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                // Atrás y Adelante, como en Obsidian: solo cuando hay a dónde ir.
+                for (fwd, can, icon, tip) in [
+                    (false, self.hist.can_back(), Icon::ChevronLeft, pick("Back", "Atrás")),
+                    (true, self.hist.can_forward(), Icon::ChevronRight, pick("Forward", "Adelante")),
+                ] {
+                    let r = ui.add_enabled_ui(can, |ui| {
+                        crate::chrome::bar_button(ui, tip, |p, r, ink, accent| {
+                            let ink = if can { ink } else { c.text_muted.gamma_multiply(0.5) };
+                            iurefficient_ui::icons::paint(p, r.shrink(2.0), icon, ink, accent);
+                        })
+                    });
+                    if r.inner.clicked() {
+                        nav = Some(fwd);
+                    }
+                }
+                ui.add_space(4.0);
                 for (i, t) in self.tabs.iter().enumerate() {
                     let label = t.label();
                     let active = i == self.active;
@@ -1612,6 +1814,9 @@ impl EditorApp {
         });
         if new_tab {
             self.push_tab(Doc::default());
+        }
+        if let Some(fwd) = nav {
+            self.navigate(fwd);
         }
         if let Some(i) = select {
             self.active = i;
@@ -1760,6 +1965,8 @@ impl EditorApp {
         }
         self.zoom_keys(&ctx);
         self.tab_keys(&ctx);
+        self.nav_keys(&ctx);
+        self.poll_relink();
         self.poll_picker(&ctx);
         self.poll_export();
         self.poll_incoming(&ctx);
@@ -1871,6 +2078,11 @@ impl EditorApp {
         self.ask_window(&ctx);
         self.recovery_window(&ctx);
         self.dialogs(&ctx);
+        self.relink_window(&ctx);
+        // La nota que se ve, al historial (Atrás no añade: ya es la actual).
+        if let Some(p) = self.doc().path.clone() {
+            self.hist.visit(&p);
+        }
     }
 }
 
@@ -2276,6 +2488,57 @@ mod chrome_tests {
         h.state_mut().follow_link(&ctx, "[[../fuera]]");
         h.run();
         assert!(!dir.path().parent().unwrap().join("fuera.md").exists());
+    }
+
+    /// Renombrar en el panel actualiza los enlaces de las notas (abiertas o no) tras preguntar, y
+    /// Atrás/Adelante recorren las notas vistas.
+    #[test]
+    fn renaming_updates_links_and_back_forward_walk_the_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let inicio = dir.path().join("inicio.md");
+        std::fs::write(&inicio, "Ver [[Acta]]\n").unwrap();
+        let acta = dir.path().join("Acta.md");
+        std::fs::write(&acta, "# Acta\n").unwrap();
+        let otra = dir.path().join("otra.md");
+        std::fs::write(&otra, "[el acta](Acta.md) y [[Acta#Pagos]]\n").unwrap();
+        let app = EditorApp::new(Doc::open(&inicio).unwrap(), None);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1000.0, 600.0))
+            .build_ui_state(|ui, a: &mut EditorApp| a.ui(ui), app);
+        h.run();
+        let ctx = h.ctx.clone();
+        h.state_mut().follow_link(&ctx, "[[Acta]]");
+        h.run_steps(2);
+        assert_eq!(h.state().doc().path.as_deref(), Some(acta.as_path()));
+        // Cambios sin guardar en «inicio»: se conservan con el enlace cambiado.
+        h.state_mut().tabs[0].doc.text.push_str("más\n");
+
+        let nueva = dir.path().join("Acta 2026.md");
+        std::fs::rename(&acta, &nueva).unwrap();
+        h.state_mut().side_act(&ctx, crate::sidebar::SideAct::Renamed(acta.clone(), nueva.clone()));
+        for _ in 0..200 {
+            h.run_steps(1);
+            if matches!(h.state().relink, Some(Relink::Ask(..))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let Some(Relink::Ask(r, files, plan)) = h.state_mut().relink.take() else { panic!("pregunta") };
+        assert_eq!(plan.len(), 2);
+        h.state_mut().apply_relink(&r, &files, &plan);
+        assert_eq!(std::fs::read_to_string(&otra).unwrap(), "[el acta](Acta%202026.md) y [[Acta 2026#Pagos]]\n");
+        assert_eq!(std::fs::read_to_string(&inicio).unwrap(), "Ver [[Acta 2026]]\n");
+        assert_eq!(h.state().tabs[0].doc.text, "Ver [[Acta 2026]]\nmás\n");
+        assert!(h.state().tabs[0].doc.dirty());
+
+        // Atrás vuelve a «inicio»; Adelante, a la nota renombrada.
+        h.state_mut().navigate(false);
+        h.run_steps(2);
+        assert_eq!(h.state().doc().path.as_deref(), Some(inicio.as_path()));
+        h.state_mut().navigate(true);
+        h.run_steps(2);
+        assert_eq!(h.state().doc().path.as_deref(), Some(nueva.as_path()));
+        assert!(!h.state().hist.can_forward());
     }
 
     /// Mapa mental: clic en el centro del dibujo y «Añadir rama hija» agrega una rama a la lista.
@@ -2722,6 +2985,17 @@ mod shot {
                     pid: 1,
                 },
             )];
+        }
+        // `IUREDITOR_SHOT_RELINK=1`: Atrás activo y «¿Actualizar los enlaces?» tras renombrar.
+        if std::env::var_os("IUREDITOR_SHOT_RELINK").is_some() {
+            app.hist.visit(&dir.join("Minuta 12-11.md"));
+            let r = crate::relink::Renamed {
+                root: dir.clone(),
+                from: dir.join("Acta.md"),
+                to: dir.join("Acta de junta.md"),
+            };
+            let plan = vec![(dir.join("Minuta 12-11.md"), 2), (dir.join("casos/Indice.md"), 1)];
+            app.relink = Some(Relink::Ask(r, Vec::new(), plan));
         }
         let mut h = egui_kittest::Harness::builder()
             .with_size(shot_size())

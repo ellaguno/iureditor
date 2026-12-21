@@ -29,7 +29,7 @@ fn fold(s: &str) -> String {
 }
 
 /// La ruta relativa con `/` y sin extensión.
-fn key_of(root: &Path, p: &Path) -> Option<String> {
+pub(crate) fn key_of(root: &Path, p: &Path) -> Option<String> {
     let rel = p.strip_prefix(root).ok()?.with_extension("");
     Some(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
 }
@@ -60,29 +60,7 @@ impl FolderNotes {
 
     /// La nota de un destino `[[destino]]` (sin `#título` ni alias), si existe.
     pub(crate) fn resolve(&self, target: &str, from: Option<&Path>) -> Option<PathBuf> {
-        let t = target.trim().trim_end_matches(".md");
-        let files = self.files();
-        let want = fold(t);
-        let mut found: Vec<&PathBuf> = if t.contains('/') {
-            // Desde la raíz, desde la carpeta del documento o como final de una ruta.
-            let local = from
-                .and_then(Path::parent)
-                .and_then(|d| key_of(&self.root, &d.join("_")))
-                .and_then(|k| k.rsplit_once('/').map(|(dir, _)| fold(&format!("{dir}/{t}"))));
-            files
-                .iter()
-                .filter(|p| {
-                    key_of(&self.root, p)
-                        .map(|k| fold(&k))
-                        .is_some_and(|k| k == want || local.as_ref() == Some(&k) || k.ends_with(&format!("/{want}")))
-                })
-                .collect()
-        } else {
-            files.iter().filter(|p| p.file_stem().is_some_and(|s| fold(&s.to_string_lossy()) == want)).collect()
-        };
-        let here = from.and_then(Path::parent);
-        found.sort_by_key(|p| (p.parent() != here, p.components().count(), p.to_string_lossy().into_owned()));
-        found.first().map(|p| (*p).clone())
+        resolve_in(&self.root, &self.files(), target, from)
     }
 
     /// Dónde se crea una nota que no existe: con `/`, bajo la carpeta; si no, junto al documento.
@@ -118,6 +96,34 @@ impl iure_doc_ui::NoteIndex for FolderNotes {
         let text = std::fs::read_to_string(&p).unwrap_or_default();
         crate::sidebar::outline(&text).into_iter().map(|(_, t, _)| t).collect()
     }
+}
+
+/// La nota de `files` (bajo `root`) a la que apunta el destino `[[destino]]` escrito en `from`:
+/// por su nombre (sin mayúsculas ni acentos; si hay varias, la de la misma carpeta y luego la de
+/// ruta más corta) o por su ruta.
+pub(crate) fn resolve_in(root: &Path, files: &[PathBuf], target: &str, from: Option<&Path>) -> Option<PathBuf> {
+    let t = target.trim().trim_end_matches(".md");
+    let want = fold(t);
+    let mut found: Vec<&PathBuf> = if t.contains('/') {
+        // Desde la raíz, desde la carpeta del documento o como final de una ruta.
+        let local = from
+            .and_then(Path::parent)
+            .and_then(|d| key_of(root, &d.join("_")))
+            .and_then(|k| k.rsplit_once('/').map(|(dir, _)| fold(&format!("{dir}/{t}"))));
+        files
+            .iter()
+            .filter(|p| {
+                key_of(root, p)
+                    .map(|k| fold(&k))
+                    .is_some_and(|k| k == want || local.as_ref() == Some(&k) || k.ends_with(&format!("/{want}")))
+            })
+            .collect()
+    } else {
+        files.iter().filter(|p| p.file_stem().is_some_and(|s| fold(&s.to_string_lossy()) == want)).collect()
+    };
+    let here = from.and_then(Path::parent);
+    found.sort_by_key(|p| (p.parent() != here, p.components().count(), p.to_string_lossy().into_owned()));
+    found.first().map(|p| (*p).clone())
 }
 
 /// Un enlace pulsado: `[[nota#título]]` → (nota, título).
