@@ -60,6 +60,20 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
+/// La ruta de `to` desde la carpeta `dir`, con `/` (`../otra/Nota.md`).
+fn relative(dir: &Path, to: &Path) -> Option<String> {
+    let (dir, to) = (normal(dir), normal(to));
+    let d: Vec<_> = dir.components().collect();
+    let t: Vec<_> = to.components().collect();
+    let same = d.iter().zip(&t).take_while(|(a, b)| a == b).count();
+    if same == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = d.iter().skip(same).map(|_| "..".to_string()).collect();
+    parts.extend(t.iter().skip(same).map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    Some(parts.join("/"))
+}
+
 impl Renamed {
     /// Las notas de la carpeta tal como estaban antes de renombrar.
     fn before(&self, after: &[PathBuf]) -> Vec<PathBuf> {
@@ -83,27 +97,49 @@ impl Renamed {
         if ext { format!("{key}.md") } else { key }
     }
 
-    /// El destino nuevo de un `[texto](destino)` escrito en `file`, si apuntaba a la nota.
-    fn new_dest(&self, dest: &str, file: &Path) -> Option<String> {
+    /// ¿La nota cambió de carpeta (no solo de nombre)?
+    fn moved(&self) -> bool {
+        self.from.parent() != self.to.parent()
+    }
+
+    /// El destino nuevo de un `[texto](destino)` o `![](imagen)` de la nota que estaba en `before`
+    /// y ahora está en `after`: si apuntaba a la nota renombrada, a su ruta nueva; si es la nota
+    /// movida, sus rutas relativas (imágenes, otros archivos) desde su carpeta nueva.
+    fn new_dest(&self, dest: &str, before: &Path, after: &Path) -> Option<String> {
         let (path, anchor) = match dest.split_once('#') {
             Some((p, a)) => (p, Some(a)),
             None => (dest, None),
         };
         let lower = path.to_ascii_lowercase();
-        if path.is_empty() || lower.contains("://") || lower.starts_with("mailto:") || Path::new(path).is_absolute() {
+        if path.is_empty()
+            || lower.contains("://")
+            || lower.starts_with("mailto:")
+            || lower.starts_with("data:")
+            || Path::new(path).is_absolute()
+        {
             return None;
         }
-        let dir = file.parent()?;
-        if normal(&dir.join(percent_decode(path))) != normal(&self.from) {
+        let target = normal(&before.parent()?.join(percent_decode(path)));
+        let mut out = if target == normal(&self.from) {
+            let name = self.to.file_name()?.to_string_lossy().into_owned();
+            if self.moved() {
+                relative(after.parent()?, &self.to)?
+            } else {
+                // Mismo estilo: solo cambia el nombre.
+                match path.rsplit_once('/') {
+                    Some((d, _)) => format!("{d}/{name}"),
+                    None => name,
+                }
+            }
+        } else if self.moved() && before == self.from && target.exists() {
+            relative(after.parent()?, &target)?
+        } else {
             return None;
-        }
-        let name = self.to.file_name()?.to_string_lossy().into_owned();
-        // Sin espacios crudos: un destino de Markdown se corta en el espacio.
-        let name = if path.contains('%') || name.contains(' ') { name.replace(' ', "%20") } else { name };
-        let mut out = match path.rsplit_once('/') {
-            Some((d, _)) => format!("{d}/{name}"),
-            None => name,
         };
+        // Sin espacios crudos: un destino de Markdown se corta en el espacio.
+        if path.contains('%') || out.contains(' ') {
+            out = out.replace(' ', "%20");
+        }
         if let Some(a) = anchor {
             out.push('#');
             out.push_str(a);
@@ -149,8 +185,9 @@ impl Renamed {
                             && !inner.contains(['[', ']'])
                             && crate::notes::resolve_in(&self.root, &before, target, Some(file_before)).as_deref()
                                 == Some(self.from.as_path());
-                        if points {
-                            out.push_str(&self.new_target(target, file, after));
+                        let new = points.then(|| self.new_target(target, file, after)).filter(|t| t != target);
+                        if let Some(new) = new {
+                            out.push_str(&new);
                             out.push_str(inner.get(cut..).unwrap_or(""));
                             n += 1;
                         } else {
@@ -166,11 +203,11 @@ impl Renamed {
                         // El destino llega hasta `)` o hasta un espacio (` "título"`).
                         let end = tail.find([')', ' ']).unwrap_or(tail.len());
                         let dest = tail.get(..end).unwrap_or("");
-                        match tail
-                            .get(end..)
-                            .filter(|r| r.starts_with([')', ' ']))
-                            .and(self.new_dest(dest, file_before))
-                        {
+                        match tail.get(end..).filter(|r| r.starts_with([')', ' '])).and(self.new_dest(
+                            dest,
+                            file_before,
+                            file,
+                        )) {
                             Some(new) => {
                                 out.push_str(&new);
                                 n += 1;
@@ -266,6 +303,26 @@ mod tests {
         let inner = r.root.join("casos/otro/Acta.md");
         let (out, n) = r.rewrite("[x](../Acta.md)", &inner, &files);
         assert_eq!((out.as_str(), n), ("[x](../Acta%20final.md)", 1));
+    }
+
+    #[test]
+    fn moving_a_note_fixes_paths_to_it_and_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("casos/assets")).unwrap();
+        std::fs::create_dir_all(root.join("archivo")).unwrap();
+        std::fs::write(root.join("casos/assets/sello.png"), "").unwrap();
+        std::fs::write(root.join("casos/Indice.md"), "").unwrap();
+        std::fs::write(root.join("archivo/Acta.md"), "").unwrap();
+        let r = Renamed { root: root.clone(), from: root.join("casos/Acta.md"), to: root.join("archivo/Acta.md") };
+        let files = crate::sidebar::list_docs(&root);
+        // Quien enlaza a la nota: la ruta nueva, relativa a su carpeta.
+        let (out, n) = r.rewrite("[a](Acta.md#x) [[casos/Acta]] [[Acta]]", &root.join("casos/Indice.md"), &files);
+        assert_eq!((out.as_str(), n), ("[a](../archivo/Acta.md#x) [[archivo/Acta]] [[Acta]]", 2), "[[Acta]] ya sirve");
+        // La nota movida: sus imágenes y enlaces siguen apuntando a lo mismo.
+        let (out, n) = r.rewrite("![s](assets/sello.png) [i](Indice.md) [n](nada.md) [w](https://x.mx)", &r.to, &files);
+        assert_eq!(out, "![s](../casos/assets/sello.png) [i](../casos/Indice.md) [n](nada.md) [w](https://x.mx)");
+        assert_eq!(n, 2);
     }
 
     #[test]

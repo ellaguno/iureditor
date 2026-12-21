@@ -13,6 +13,9 @@ use egui::{RichText, Sense, Ui, vec2};
 use iurefficient_ui::icons::{self, Icon};
 use iurefficient_ui::{pick, theme};
 
+/// Lo que se lista de una carpeta: los documentos y las subcarpetas vacías.
+type Tree = (Vec<PathBuf>, Vec<PathBuf>);
+
 /// Archivos que se listan como mucho.
 const MAX_FILES: usize = 2_000;
 /// Profundidad de carpetas.
@@ -70,7 +73,11 @@ pub(crate) struct Sidebar {
     files: Option<(PathBuf, Vec<PathBuf>, f64)>,
     /// La lista que se está leyendo en otro hilo (carpeta, resultado): recorrer una carpeta grande
     /// en el hilo de la interfaz la detenía un momento cada pocos segundos.
-    listing: Option<(PathBuf, Receiver<Vec<PathBuf>>)>,
+    listing: Option<(PathBuf, Receiver<Tree>)>,
+    /// Las subcarpetas vacías de la lista (también reciben archivos arrastrados).
+    empty_dirs: Vec<PathBuf>,
+    /// Por qué no se pudo mover un archivo arrastrado.
+    move_error: Option<String>,
     pub query: String,
     pub results: Vec<Hit>,
     searched: String,
@@ -149,6 +156,42 @@ pub(crate) fn rename(from: &Path, name: &str) -> Result<PathBuf, String> {
     std::fs::rename(from, &to).map(|()| to).map_err(|e| e.to_string())
 }
 
+/// Mueve un archivo a la carpeta `dir` (con su nombre). Devuelve la ruta nueva.
+pub(crate) fn move_into(from: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let name = from.file_name().ok_or_else(|| pick("Invalid name.", "Nombre no válido.").to_string())?;
+    let to = dir.join(name);
+    if to == from {
+        return Ok(to);
+    }
+    if to.exists() {
+        return Err(pick("A file with that name already exists there.", "Ya existe allí un archivo con ese nombre.")
+            .to_string());
+    }
+    std::fs::rename(from, &to).map(|()| to).map_err(|e| e.to_string())
+}
+
+/// Lo que se arrastra en Archivos: un documento.
+#[derive(Clone, Debug)]
+struct Dragged(PathBuf);
+
+/// ¿Se está arrastrando un documento?
+fn dragging(ctx: &egui::Context) -> bool {
+    egui::DragAndDrop::has_payload_of_type::<Dragged>(ctx)
+}
+
+/// Una fila de Archivos donde se puede soltar un documento (para moverlo a `dir`): se marca al
+/// pasar por encima y dice si se soltó en ella.
+fn drop_target(ui: &Ui, r: &egui::Response, dir: &Path) -> Option<PathBuf> {
+    let p = r.dnd_hover_payload::<Dragged>()?;
+    // A su propia carpeta no se mueve.
+    if p.0.parent() == Some(dir) {
+        return None;
+    }
+    let c = theme::colors(ui);
+    ui.painter().rect_stroke(r.rect.shrink(1.0), 4.0, egui::Stroke::new(1.5, c.accent), egui::StrokeKind::Inside);
+    r.dnd_release_payload::<Dragged>().map(|p| p.0.clone())
+}
+
 /// El ancla de un título, como GitHub: minúsculas, letras, números, `-` y `_`; los espacios, `-`.
 pub(crate) fn slug(title: &str) -> String {
     title
@@ -217,11 +260,20 @@ fn is_doc(p: &Path) -> bool {
 /// Los documentos de una carpeta (y sus subcarpetas), ordenados, sin carpetas ocultas ni de
 /// compilación.
 pub(crate) fn list_docs(root: &Path) -> Vec<PathBuf> {
+    list_tree(root).0
+}
+
+/// Los documentos (como [`list_docs`]) y las subcarpetas vacías (las recién creadas, para poder
+/// soltar archivos en ellas).
+pub(crate) fn list_tree(root: &Path) -> Tree {
     let mut out = Vec::new();
+    let mut empty = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut seen = false;
         for e in rd.flatten().take(10_000) {
+            seen = true;
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
@@ -236,13 +288,17 @@ pub(crate) fn list_docs(root: &Path) -> Vec<PathBuf> {
                 out.push(p);
                 if out.len() >= MAX_FILES {
                     out.sort();
-                    return out;
+                    return (out, empty);
                 }
             }
         }
+        if !seen && dir != root && empty.len() < MAX_FILES {
+            empty.push(dir);
+        }
     }
     out.sort();
-    out
+    empty.sort();
+    (out, empty)
 }
 
 /// Busca `query` (sin distinguir mayúsculas) en los documentos de `root`.
@@ -279,9 +335,14 @@ pub(crate) fn search(root: &Path, query: &str) -> Vec<Hit> {
 
 /// Un renglón del panel que se puede pulsar.
 pub(crate) fn row(ui: &mut Ui, text: &str, indent: f32, selected: bool, muted: bool) -> egui::Response {
+    row_sense(ui, text, indent, selected, muted, Sense::click())
+}
+
+/// [`row`] con otro `sense` (las de Archivos también se arrastran).
+fn row_sense(ui: &mut Ui, text: &str, indent: f32, selected: bool, muted: bool, sense: Sense) -> egui::Response {
     let c = theme::colors(ui);
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), sense);
     if selected {
         ui.painter().rect_filled(rect, 4.0, c.selection_inactive);
         ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 1.0, c.accent);
@@ -351,9 +412,29 @@ impl Sidebar {
             });
         });
         let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
-        ui.add(egui::Label::new(RichText::new(name.to_uppercase()).small().color(c.text_muted)).truncate())
+        let r = ui
+            .add(egui::Label::new(RichText::new(name.to_uppercase()).small().color(c.text_muted)).truncate())
             .on_hover_text(root.display().to_string());
+        // Soltar aquí un documento lo lleva a la carpeta principal.
+        if let Some(from) = drop_target(ui, &r, root) {
+            act = self.moved(&from, root);
+        }
         act
+    }
+
+    /// Mueve un documento arrastrado a `dir`; con error, lo dice bajo la cabecera.
+    fn moved(&mut self, from: &Path, dir: &Path) -> Option<SideAct> {
+        self.files = None;
+        match move_into(from, dir) {
+            Ok(to) => {
+                self.move_error = None;
+                (to != from).then(|| SideAct::Renamed(from.to_path_buf(), to))
+            }
+            Err(e) => {
+                self.move_error = Some(e);
+                None
+            }
+        }
     }
 
     /// El campo para el nombre nuevo: Intro crea o renombra; Esc cancela. Con error se queda abierto.
@@ -553,8 +634,9 @@ impl Sidebar {
                         let now = ctx.input(|i| i.time);
                         // La lista se renueva cada pocos segundos (archivos nuevos o borrados).
                         if let Some((r, rx)) = self.listing.as_ref()
-                            && let Ok(list) = rx.try_recv()
+                            && let Ok((list, empty)) = rx.try_recv()
                         {
+                            self.empty_dirs = empty;
                             self.files = Some((r.clone(), list, now));
                             self.listing = None;
                         }
@@ -563,7 +645,7 @@ impl Sidebar {
                             let (tx, rx) = std::sync::mpsc::channel();
                             let dir = root.clone();
                             std::thread::spawn(move || {
-                                let _ = tx.send(list_docs(&dir));
+                                let _ = tx.send(list_tree(&dir));
                             });
                             self.listing = Some((root.clone(), rx));
                         }
@@ -580,6 +662,9 @@ impl Sidebar {
                         if let Some(a) = self.name_field(ui, &root) {
                             act = Some(a);
                         }
+                        if let Some(e) = &self.move_error {
+                            ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
+                        }
                         egui::ScrollArea::vertical().id_salt("side-files").show(ui, |ui| {
                             let files = self.files.as_ref().map(|(_, f, _)| f.clone()).unwrap_or_default();
                             if files.is_empty() {
@@ -591,63 +676,88 @@ impl Sidebar {
                                     .color(c.text_muted),
                                 );
                             }
-                            // Primero los de la carpeta, luego cada subcarpeta bajo su nombre; cada
-                            // archivo con solo su nombre (el completo, en el globo si no cabe).
-                            let mut files = files;
-                            let dir_of = |p: &Path| {
-                                p.parent()
-                                    .and_then(|d| d.strip_prefix(&root).ok())
-                                    .map(Path::to_path_buf)
-                                    .unwrap_or_default()
-                            };
-                            files.sort_by_cached_key(|p| {
-                                let dir = dir_of(p);
-                                (!dir.as_os_str().is_empty(), dir, p.clone())
-                            });
-                            let mut last_dir: Option<PathBuf> = None;
+                            // Primero los de la carpeta, luego cada subcarpeta bajo su nombre (también
+                            // las vacías); cada archivo con solo su nombre (el completo, en el globo si
+                            // no cabe). Un archivo se arrastra a una carpeta (o a otro archivo: a la
+                            // carpeta de ese) para moverlo.
+                            let rel = |d: &Path| d.strip_prefix(&root).map(Path::to_path_buf).unwrap_or_default();
+                            let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
+                            for d in &self.empty_dirs {
+                                groups.entry(rel(d)).or_default();
+                            }
                             for p in files {
-                                let dir = dir_of(&p);
+                                groups.entry(p.parent().map(rel).unwrap_or_default()).or_default().push(p);
+                            }
+                            for (dir, files) in groups {
                                 let nested = !dir.as_os_str().is_empty();
-                                if nested && last_dir.as_ref() != Some(&dir) {
+                                let abs = root.join(&dir);
+                                if nested {
                                     let label = format!("{}/", dir.display());
                                     let r = row(ui, &label, 0.0, false, true);
                                     let r = if fits(ui, &label, 0.0) { r } else { r.on_hover_text(&label) };
+                                    if let Some(from) = drop_target(ui, &r, &abs) {
+                                        act = self.moved(&from, &abs);
+                                    }
                                     if r.on_hover_text(pick("Open this folder", "Abrir esta carpeta")).clicked() {
-                                        self.root = Some(root.join(&dir));
+                                        self.root = Some(abs.clone());
                                         self.files = None;
                                     }
                                 }
-                                last_dir = Some(dir);
-                                let indent = if nested { 14.0 } else { 0.0 };
-                                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                let selected = doc.is_some_and(|d| d == p);
-                                let r = row(ui, &name, indent, selected, false);
-                                let r = if fits(ui, &name, indent) { r } else { r.on_hover_text(&name) };
-                                if r.clicked() {
-                                    act = Some(SideAct::Open(p.clone(), None));
+                                for p in files {
+                                    let indent = if nested { 14.0 } else { 0.0 };
+                                    let name =
+                                        p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                    let selected = doc.is_some_and(|d| d == p);
+                                    let r = row_sense(ui, &name, indent, selected, false, Sense::click_and_drag());
+                                    let r = if fits(ui, &name, indent) || dragging(ui.ctx()) {
+                                        r
+                                    } else {
+                                        r.on_hover_text(&name)
+                                    };
+                                    r.dnd_set_drag_payload(Dragged(p.clone()));
+                                    if r.dragged() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                        if let Some(at) = ui.ctx().pointer_interact_pos() {
+                                            egui::Area::new(egui::Id::unique("iureditor-files-drag"))
+                                                .order(egui::Order::Tooltip)
+                                                .fixed_pos(at + vec2(12.0, 4.0))
+                                                .interactable(false)
+                                                .show(ui.ctx(), |ui| {
+                                                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(&name));
+                                                });
+                                        }
+                                    }
+                                    if let Some(from) = drop_target(ui, &r, &abs) {
+                                        act = self.moved(&from, &abs);
+                                    }
+                                    if r.clicked() {
+                                        act = Some(SideAct::Open(p.clone(), None));
+                                    }
+                                    r.context_menu(|ui| {
+                                        if ui.button(pick("Rename…", "Renombrar…")).clicked() {
+                                            let stem = p
+                                                .file_stem()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_default();
+                                            self.naming = Some(Naming::Rename(p.clone(), stem));
+                                            self.name_error = None;
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui.button(pick("New file", "Nuevo archivo")).clicked() {
+                                            self.naming = Some(Naming::File(String::new()));
+                                            ui.close();
+                                        }
+                                        if ui.button(pick("New folder", "Nueva carpeta")).clicked() {
+                                            self.naming = Some(Naming::Folder(String::new()));
+                                            ui.close();
+                                        }
+                                        if ui.button(pick("Reload", "Recargar")).clicked() {
+                                            self.files = None;
+                                            ui.close();
+                                        }
+                                    });
                                 }
-                                r.context_menu(|ui| {
-                                    if ui.button(pick("Rename…", "Renombrar…")).clicked() {
-                                        let stem =
-                                            p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                        self.naming = Some(Naming::Rename(p.clone(), stem));
-                                        self.name_error = None;
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if ui.button(pick("New file", "Nuevo archivo")).clicked() {
-                                        self.naming = Some(Naming::File(String::new()));
-                                        ui.close();
-                                    }
-                                    if ui.button(pick("New folder", "Nueva carpeta")).clicked() {
-                                        self.naming = Some(Naming::Folder(String::new()));
-                                        ui.close();
-                                    }
-                                    if ui.button(pick("Reload", "Recargar")).clicked() {
-                                        self.files = None;
-                                        ui.close();
-                                    }
-                                });
                             }
                         });
                     }

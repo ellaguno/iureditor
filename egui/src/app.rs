@@ -1626,7 +1626,13 @@ impl EditorApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 80.0])
             .show(ctx, |ui| {
-                ui.label(format!("«{}» {} «{}».", name(&r.from), pick("is now", "ahora es"), name(&r.to)));
+                if r.from.parent() == r.to.parent() {
+                    ui.label(format!("«{}» {} «{}».", name(&r.from), pick("is now", "ahora es"), name(&r.to)));
+                } else {
+                    let dir = r.to.parent().and_then(|d| d.strip_prefix(&r.root).ok()).map(|d| d.display().to_string());
+                    let dir = dir.filter(|d| !d.is_empty()).map_or_else(|| "/".to_string(), |d| format!("{d}/"));
+                    ui.label(format!("«{}» {} «{dir}».", name(&r.from), pick("was moved to", "se movió a")));
+                }
                 ui.label(format!(
                     "{links} {} {} {}. {}",
                     pick(
@@ -2539,6 +2545,55 @@ mod chrome_tests {
         h.run_steps(2);
         assert_eq!(h.state().doc().path.as_deref(), Some(nueva.as_path()));
         assert!(!h.state().hist.can_forward());
+    }
+
+    /// Arrastrar un archivo del panel a una carpeta (aunque esté vacía) lo mueve allí, y los
+    /// enlaces que apuntaban a él se ajustan tras preguntar.
+    #[test]
+    fn dragging_a_file_onto_a_folder_moves_it() {
+        iurefficient_ui::lang::set_lang(iurefficient_ui::lang::Lang::Es);
+        let dir = tempfile::tempdir().unwrap();
+        let inicio = dir.path().join("inicio.md");
+        std::fs::write(&inicio, "Ver [la nota](mover.md)\n").unwrap();
+        std::fs::write(dir.path().join("mover.md"), "# Mover\n").unwrap();
+        std::fs::create_dir(dir.path().join("archivo")).unwrap();
+        let mut app = EditorApp::new(Doc::open(&inicio).unwrap(), None);
+        app.side.tab = crate::sidebar::SideTab::Files;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1000.0, 600.0))
+            .build_ui_state(|ui, a: &mut EditorApp| a.ui(ui), app);
+        for _ in 0..200 {
+            h.run_steps(1);
+            if h.query_by_label("archivo/").is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let from = h.get_by_label("mover.md").rect().center();
+        let to = h.get_by_label("archivo/").rect().center();
+        h.hover_at(from);
+        h.run();
+        h.drag_at(from);
+        h.run();
+        for i in 1..=6 {
+            h.hover_at(from + (to - from) * (i as f32 / 6.0));
+            h.run();
+        }
+        h.drop_at(to);
+        h.run_steps(2);
+        let moved = dir.path().join("archivo/mover.md");
+        assert!(moved.is_file() && !dir.path().join("mover.md").exists(), "se movió");
+        for _ in 0..200 {
+            h.run_steps(1);
+            if matches!(h.state().relink, Some(Relink::Ask(..))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.get_by_label("Actualizar").click();
+        h.run_steps(2);
+        assert_eq!(h.state().doc().text, "Ver [la nota](archivo/mover.md)\n");
+        assert_eq!(std::fs::read_to_string(&inicio).unwrap(), "Ver [la nota](archivo/mover.md)\n");
     }
 
     /// Mapa mental: clic en el centro del dibujo y «Añadir rama hija» agrega una rama a la lista.
