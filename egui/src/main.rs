@@ -9,6 +9,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod activate;
+mod asciipaste;
 mod app;
 mod assistant;
 mod backlinks;

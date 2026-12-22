@@ -2042,6 +2042,10 @@ impl EditorApp {
                         std::sync::Arc::new(crate::diagrams::Formulas::new(ui, self.zoom * DOC_SCALE)),
                         std::sync::Arc::new(iure_doc_ui::LocalImages::new(folder.clone())),
                     ]));
+                // Tablas y diagramas ASCII pegados de una terminal: a Markdown (como la versión
+                // Tauri). Antes del editor, que si no pegaría el HTML de la terminal o el texto tal
+                // cual.
+                crate::asciipaste::convert_paste(ui.ctx());
                 // Pegar de la web, Word o Google Docs pega su Markdown (el HTML del portapapeles).
                 let hooks = iure_doc_ui::Hooks {
                     diagrams: Some(diagrams),
