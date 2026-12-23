@@ -209,6 +209,10 @@ files.
 
 Full policy (English and Spanish): [PRIVACY.md](PRIVACY.md).
 
+## Support this project
+
+☕ If you find this project useful, you can support it: [buy me a coffee](https://buymeacoffee.com/ellaguno).
+
 ## License
 
 [Apache License 2.0](LICENSE)

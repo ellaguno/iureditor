@@ -221,6 +221,10 @@ versión de las apps de escritorio de Iurefficient. No recopila telemetría ni
 estadísticas de uso; los documentos se editan localmente y las credenciales se
 guardan en el llavero del sistema operativo, nunca en archivos de configuración.*
 
+## Apoya este proyecto
+
+☕ Si este proyecto te sirve, puedes apoyarlo: [cómprame un café](https://buymeacoffee.com/ellaguno).
+
 ## Licencia
 
 [Apache License 2.0](LICENSE)
