@@ -1019,7 +1019,7 @@ impl EditorApp {
                     self.notice =
                         Some(pick("The document has no headings.", "El documento no tiene títulos.").to_string());
                 } else {
-                    self.apply_to_active(ctx, iure_doc_ui::ExternalEdit::Insert(toc));
+                    self.apply_to_active(ctx, iure_doc_ui::ExternalEdit::Block { md: toc, caret: None });
                 }
             }
             MenuAct::SelectAll => {
@@ -1371,7 +1371,7 @@ impl EditorApp {
                 use crate::assistant::AssistAct;
                 match a {
                     AssistAct::Insert(t) => {
-                        self.apply_to_active(ctx, iure_doc_ui::ExternalEdit::Insert(format!("\n\n{t}\n")))
+                        self.apply_to_active(ctx, iure_doc_ui::ExternalEdit::Block { md: t, caret: None })
                     }
                     AssistAct::Replace(t) => self.apply_to_active(ctx, iure_doc_ui::ExternalEdit::Replace(t)),
                     AssistAct::Connect => self.side.tab = crate::sidebar::SideTab::Iurefficient,
@@ -2217,6 +2217,36 @@ mod tests {
         h.state_mut().menu_act(&ctx, crate::chrome::MenuAct::PageWidth(crate::drafts::PageWidth::Full));
         let again = EditorApp::new(Doc::default(), None).with_prefs(prefs);
         assert_eq!(again.page, crate::drafts::PageWidth::Full);
+    }
+
+    /// El índice y lo que inserta el asistente van en su propio párrafo: no parten el del cursor.
+    #[test]
+    fn toc_and_assistant_text_do_not_split_the_paragraph() {
+        iurefficient_ui::lang::set_lang(iurefficient_ui::lang::Lang::Es);
+        let t = "# Uno\n\nPalabra\n";
+        let run = |act: &dyn Fn(&mut EditorApp, &egui::Context)| {
+            let doc = Doc { path: None, saved: t.into(), text: t.into(), mtime: None };
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(900.0, 600.0))
+                .build_ui_state(|ui, a: &mut EditorApp| a.ui(ui), EditorApp::new(doc, None));
+            h.run();
+            h.get_by_label("Documento").focus();
+            h.run();
+            // Al enfocar, el cursor queda al final del título: se lleva a la mitad de «Uno».
+            h.key_press(Key::ArrowLeft);
+            h.run();
+            let ctx = h.ctx.clone();
+            act(h.state_mut(), &ctx);
+            h.run_steps(3);
+            h.state().doc().text.clone()
+        };
+        let toc = run(&|a, ctx| a.menu_act(ctx, crate::chrome::MenuAct::InsertToc));
+        assert_eq!(toc, "# Uno\n\n- [Uno](#uno)\n\nPalabra\n");
+        let answer = run(&|a, ctx| {
+            let act = crate::assistant::AssistAct::Insert("Dos líneas\n\nmás".into());
+            a.side_act(ctx, crate::sidebar::SideAct::Assist(act));
+        });
+        assert_eq!(answer, "# Uno\n\nDos líneas\n\nmás\n\nPalabra\n");
     }
 
     #[test]
